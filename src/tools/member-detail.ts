@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { getStrategy } from '../services/strategy.js';
 import { getOsCommands } from '../os/index.js';
 import { getProvider } from '../providers/index.js';
-import { getAgentOS } from '../utils/agent-helpers.js';
+import { getAgentOS, getAgentShell } from '../utils/agent-helpers.js';
 import { memberIdentifier, resolveMember } from '../utils/resolve-member.js';
 import { updateAgent } from '../services/registry.js';
 import type { Agent } from '../types.js';
@@ -26,7 +26,7 @@ export async function memberDetail(input: MemberDetailInput): Promise<string> {
   const agent = agentOrError as Agent;
 
   const os = getAgentOS(agent);
-  const cmds = getOsCommands(os);
+  const cmds = getOsCommands(os, getAgentShell(agent));
   const isLocal = agent.agentType === 'local';
   const strategy = getStrategy(agent);
 
@@ -39,6 +39,7 @@ export async function memberDetail(input: MemberDetailInput): Promise<string> {
     host: isLocal ? '(local)' : `${agent.host}:${agent.port}`,
     username: agent.username ?? undefined,
     os,
+    shell: agent.shell ?? undefined,
     folder: agent.workFolder,
     // The origin URL of the repo `folder` is a clone of, when the registration
     // record proves it (knownRepoRemoteUrl's single-genuine-URL rule). This is
@@ -48,6 +49,19 @@ export async function memberDetail(input: MemberDetailInput): Promise<string> {
     // knowledge collapses into the shared 'default' KB.
     repo_remote_url: knownRepoRemoteUrl(agent),
     vcsProvider: agent.vcsProvider ?? undefined,
+    // The git access level this member's VCS credentials are minted at
+    // (register_member/update_member's git_access, stored as Agent.gitAccess).
+    // Surfaced for the same reason as repo_remote_url above: the fleet-sprint
+    // engine has no registry of its own, so member_detail is its ONLY source
+    // for member facts. Its Sync-step workflows-permission preflight needs the
+    // level ACTUALLY registered for this member -- a member registered 'read'
+    // or 'issues' gets a token with no 'workflows' permission (see
+    // mapAccessLevel in src/services/github-app.ts) and every push touching
+    // .github/workflows/** will be rejected by GitHub. Without this field the
+    // engine can only assume its own default level and the warning is
+    // unreachable. Absent when the member was registered without an explicit
+    // git_access (the engine then falls back to its provisioning default).
+    gitAccess: agent.gitAccess ?? undefined,
   };
 
   // -- Cloud Info (parallel with connectivity check) --
@@ -268,7 +282,8 @@ export async function memberDetail(input: MemberDetailInput): Promise<string> {
 
   const icon = agent.icon ?? DEFAULT_ICON;
   const userStr = agent.username ? ` | user=${agent.username}` : '';
-  let t = `${icon} ${agent.friendlyName} (${agent.agentType})${userStr} | ${connStatus} | os=${os} | provider=${agent.llmProvider ?? 'claude'} | cli=${cli.version}\n`;
+  const shellStr = agent.shell ? ` | shell=${agent.shell}` : '';
+  let t = `${icon} ${agent.friendlyName} (${agent.agentType})${userStr} | ${connStatus} | os=${os}${shellStr} | provider=${agent.llmProvider ?? 'claude'} | cli=${cli.version}\n`;
   const tokenStr = agent.llmProvider === 'none'
     ? ' | compute only'
     : agent.tokenUsage ? ` | tokens=in:${agent.tokenUsage.input} out:${agent.tokenUsage.output}` : '';

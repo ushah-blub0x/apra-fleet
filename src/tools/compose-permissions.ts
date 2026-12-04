@@ -11,6 +11,9 @@ import { memberIdentifier, resolveMember } from '../utils/resolve-member.js';
 import { getProvider } from '../providers/index.js';
 import { seedWorkspaceTrust } from '../utils/workspace-trust.js';
 import type { Agent } from '../types.js';
+import type { MemberShell } from '../os/os-commands.js';
+import { getAgentShell, isPosixShell } from '../utils/agent-helpers.js';
+import { getProviderInstallConfig, INSTALLABLE_LLM_PROVIDERS, readInstallConfig } from '../cli/config.js';
 
 export const composePermissionsSchema = z.object({
   ...memberIdentifier,
@@ -22,6 +25,19 @@ export const composePermissionsSchema = z.object({
 });
 
 export type ComposePermissionsInput = z.infer<typeof composePermissionsSchema>;
+
+// my-beads-db-27m.27: these are quick local filesystem probes (mkdir/cat/echo/
+// PowerShell one-liners) that normally complete in milliseconds under
+// LocalStrategy, but under full-suite parallel test load the host can be too
+// contended to even schedule the spawned shell for several seconds -- and
+// since none of these commands stream progress output, that whole stall
+// counts as "inactivity" against strategy.ts's rolling inactivity timer
+// (LocalStrategy.execCommand's resetInactivityTimer/settle). The old 5000ms
+// value fired spuriously under that contention (register-member.test.ts AC3);
+// 15000ms leaves real headroom for host contention while still being a hard,
+// killable ceiling -- not a bump to vitest's own per-test timeout, and not a
+// removal of the inactivity ceiling itself.
+const LOCAL_FS_OP_TIMEOUT_MS = 15000;
 
 // Stack marker files -> profile keys
 const STACK_MAP: Record<string, string> = {
@@ -141,23 +157,62 @@ interface Ledger {
   granted: Array<{ permission: string; reason: string; date: string }>;
 }
 
-function findProfilesDir(): string {
-  // Installed: ~/.claude/skills/fleet/profiles/ (new location after skill split)
-  const installedFleet = path.join(os.homedir(), '.claude', 'skills', 'fleet', 'profiles');
-  if (fs.existsSync(installedFleet)) return installedFleet;
+function isCompleteProfilesDir(profilesDir: string): boolean {
+  try {
+    return ['base-dev.json', 'base-reviewer.json']
+      .every(file => fs.statSync(path.join(profilesDir, file)).isFile());
+  } catch {
+    return false;
+  }
+}
+
+export function findProfilesDir(homeDir = os.homedir(), startDir = __dirname): string {
+  const searched: string[] = [];
+  const installConfig = readInstallConfig(path.join(homeDir, '.apra-fleet', 'data', 'install-config.json'));
+  const providerIndex = new Map<string, number>(
+    INSTALLABLE_LLM_PROVIDERS.map((provider, index) => [provider, index] as const),
+  );
+  const installedProviders = Object.entries(installConfig.providers)
+    .filter(([provider, config]) => providerIndex.has(provider) && config !== null && typeof config === 'object')
+    .map(([provider, config]) => ({
+      provider: provider as typeof INSTALLABLE_LLM_PROVIDERS[number],
+      installedAt: typeof config.installedAt === 'string' ? Date.parse(config.installedAt) : NaN,
+    }))
+    .sort((a, b) => {
+      const aValid = !Number.isNaN(a.installedAt);
+      const bValid = !Number.isNaN(b.installedAt);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      if (aValid && a.installedAt !== b.installedAt) return b.installedAt - a.installedAt;
+      return providerIndex.get(a.provider)! - providerIndex.get(b.provider)!;
+    })
+    .map(({ provider }) => provider);
+  const installedSet = new Set(installedProviders);
+  const providers = [
+    ...installedProviders,
+    ...INSTALLABLE_LLM_PROVIDERS.filter(provider => !installedSet.has(provider)),
+  ];
+
+  for (const provider of providers) {
+    const candidate = path.join(getProviderInstallConfig(provider, homeDir).fleetSkillsDir, 'profiles');
+    searched.push(candidate);
+    if (isCompleteProfilesDir(candidate)) return candidate;
+  }
   // Installed (legacy): ~/.claude/skills/pm/profiles/
-  const installedPm = path.join(os.homedir(), '.claude', 'skills', 'pm', 'profiles');
-  if (fs.existsSync(installedPm)) return installedPm;
+  const installedPm = path.join(homeDir, '.claude', 'skills', 'pm', 'profiles');
+  searched.push(installedPm);
+  if (isCompleteProfilesDir(installedPm)) return installedPm;
   // Dev: walk up from __dirname looking for skills/fleet/profiles/
-  let dir = __dirname;
+  let dir = startDir;
   for (let i = 0; i < 6; i++) {
     const candidateFleet = path.join(dir, 'skills', 'fleet', 'profiles');
-    if (fs.existsSync(candidateFleet)) return candidateFleet;
+    searched.push(candidateFleet);
+    if (isCompleteProfilesDir(candidateFleet)) return candidateFleet;
     const candidatePm = path.join(dir, 'skills', 'pm', 'profiles');
-    if (fs.existsSync(candidatePm)) return candidatePm;
+    searched.push(candidatePm);
+    if (isCompleteProfilesDir(candidatePm)) return candidatePm;
     dir = path.dirname(dir);
   }
-  throw new Error('Cannot find profiles directory');
+  throw new Error(`No complete profiles directory (base-dev.json + base-reviewer.json) found. Searched: ${searched.join(', ')}`);
 }
 
 function loadProfile(profilesDir: string, name: string): any {
@@ -200,7 +255,7 @@ async function detectStacks(agent: Agent, projectSubdir?: string): Promise<strin
   }
   // .sln/.csproj need glob - check separately
   // TODO: same unbranched-POSIX defect class as above -- not yet OS-branched.
-  const dotnetCheck = await strategy.execCommand(`cd "${checkDir}" 2>/dev/null && ls *.sln *.csproj 2>/dev/null || true`, 5000);
+  const dotnetCheck = await strategy.execCommand(`cd "${checkDir}" 2>/dev/null && ls *.sln *.csproj 2>/dev/null || true`, LOCAL_FS_OP_TIMEOUT_MS);
   if (dotnetCheck.stdout.trim()) found.add('dotnet');
   return [...found];
 }
@@ -358,10 +413,22 @@ function stableStringify(value: unknown): string {
  *  <workFolder>/.claude/settings.local.json -- the read-back verification
  *  passed because it re-read the same (wrong) relative path it had just
  *  written, so the mismatch was invisible to that check alone. */
-function resolveRemotePath(workFolder: string, relPath: string, isWindows: boolean): string {
+function resolveRemotePath(
+  workFolder: string,
+  relPath: string,
+  isWindows: boolean,
+  shell?: MemberShell,
+): string {
   if (isWindows) {
     const base = workFolder.replace(/[\\/]+$/, '').replace(/\//g, '\\');
-    return `${base}\\${relPath.replace(/\//g, '\\')}`;
+    const winPath = `${base}\\${relPath.replace(/\//g, '\\')}`;
+    // A Git-for-Windows member runs bash.exe, where a backslash inside double
+    // quotes is a literal character, not a path separator. MSYS accepts the
+    // drive-letter form with forward slashes ("C:/Users/..."), so hand bash
+    // that instead. Every other Windows member (pwsh7/powershell5/unrecorded)
+    // keeps the byte-identical backslash string it got before.
+    if (isPosixShell(isWindows, shell)) return winPath.replace(/\\/g, '/');
+    return winPath;
   }
   const base = workFolder.replace(/\/+$/, '');
   return `${base}/${relPath}`;
@@ -373,17 +440,19 @@ async function deliverConfigFile(
   workFolder: string,
   filePath: string,
   content: Record<string, unknown> | string,
+  shell?: MemberShell,
 ): Promise<void> {
   const isWindows = agentOs === 'windows';
-  const absPath = resolveRemotePath(workFolder, filePath, isWindows);
+  const posix = isPosixShell(isWindows, shell);
+  const absPath = resolveRemotePath(workFolder, filePath, isWindows, shell);
   const winPath = absPath.replace(/\//g, '\\');
-  const dir = isWindows
-    ? winPath.split('\\').slice(0, -1).join('\\')
-    : absPath.split('/').slice(0, -1).join('/');
-  const mkdirCmd = isWindows
-    ? `New-Item -ItemType Directory -Force "${dir}"`
-    : `mkdir -p "${dir}"`;
-  const mkdirResult = await strategy.execCommand(mkdirCmd, 5000);
+  const dir = posix
+    ? absPath.split('/').slice(0, -1).join('/')
+    : winPath.split('\\').slice(0, -1).join('\\');
+  const mkdirCmd = posix
+    ? `mkdir -p "${dir}"`
+    : `New-Item -ItemType Directory -Force "${dir}"`;
+  const mkdirResult = await strategy.execCommand(mkdirCmd, LOCAL_FS_OP_TIMEOUT_MS);
   if (mkdirResult.code !== 0) {
     throw new ConfigDeliveryError(
       absPath,
@@ -391,13 +460,13 @@ async function deliverConfigFile(
     );
   }
 
-  const readCmd = isWindows
-    ? `Get-Content -Raw "${winPath}" -ErrorAction SilentlyContinue`
-    : `cat "${absPath}" 2>/dev/null || true`;
+  const readCmd = posix
+    ? `cat "${absPath}" 2>/dev/null || true`
+    : `Get-Content -Raw "${winPath}" -ErrorAction SilentlyContinue`;
 
   let mergedContent: Record<string, unknown> | string = content;
   if (isPlainObject(content)) {
-    const readResult = await strategy.execCommand(readCmd, 5000);
+    const readResult = await strategy.execCommand(readCmd, LOCAL_FS_OP_TIMEOUT_MS);
     let existing: Record<string, unknown> = {};
     try {
       const parsed = JSON.parse(readResult.stdout.trim());
@@ -412,10 +481,10 @@ async function deliverConfigFile(
     ? mergedContent
     : JSON.stringify(mergedContent, null, 2);
 
-  const writeCmd = isWindows
-    ? `[System.IO.File]::WriteAllText("${winPath}", '${contentStr.replace(/'/g, "''")}', (New-Object System.Text.UTF8Encoding($false)))`
-    : `cat > "${absPath}" << 'FLEET_PERMS_EOF'\n${contentStr}\nFLEET_PERMS_EOF`;
-  const writeResult = await strategy.execCommand(writeCmd, 5000);
+  const writeCmd = posix
+    ? `cat > "${absPath}" << 'FLEET_PERMS_EOF'\n${contentStr}\nFLEET_PERMS_EOF`
+    : `[System.IO.File]::WriteAllText("${winPath}", '${contentStr.replace(/'/g, "''")}', (New-Object System.Text.UTF8Encoding($false)))`;
+  const writeResult = await strategy.execCommand(writeCmd, LOCAL_FS_OP_TIMEOUT_MS);
   if (writeResult.code !== 0) {
     throw new ConfigDeliveryError(
       absPath,
@@ -427,7 +496,7 @@ async function deliverConfigFile(
   // catches the silent no-op class of failure that a nonzero exit code alone
   // would miss (e.g. a write that "succeeds" but resolves to the wrong path, or
   // a PowerShell quoting fault that writes nothing).
-  const verifyResult = await strategy.execCommand(readCmd, 5000);
+  const verifyResult = await strategy.execCommand(readCmd, LOCAL_FS_OP_TIMEOUT_MS);
   const readBack = verifyResult.stdout.trim();
   if (!readBack) {
     throw new ConfigDeliveryError(
@@ -476,6 +545,9 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
 
   const provider = getProvider(agent.llmProvider);
   const strategy = getStrategy(agent);
+  // The member's registered shell decides POSIX vs PowerShell command strings
+  // for every config write below (apra-fleet-7dir.1.3).
+  const agentShell = getAgentShell(agent);
   const profilesDir = findProfilesDir();
   const ledger = input.project_folder ? loadLedger(input.project_folder) : { stacks: [], granted: [] };
 
@@ -501,12 +573,12 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
       // wrong file here would silently discard every pre-existing grant in the
       // real settings.local.json once the write lands at the correct path.
       const isWindowsAgent = (agent.os ?? 'linux') === 'windows';
-      const absSettingsPath = resolveRemotePath(agent.workFolder, '.claude/settings.local.json', isWindowsAgent);
-      // TODO: unbranched POSIX `2>/dev/null || echo` -- same defect class as
-      // orphan-recovery.ts's pid-alive/file-read commands. Not yet OS-branched.
-      const readResult = isWindowsAgent
-        ? await strategy.execCommand(`Get-Content -Raw "${absSettingsPath.replace(/\//g, '\\')}" -ErrorAction SilentlyContinue`, 5000)
-        : await strategy.execCommand(`cat "${absSettingsPath}" 2>/dev/null || echo "{}"`, 5000);
+      const absSettingsPath = resolveRemotePath(agent.workFolder, '.claude/settings.local.json', isWindowsAgent, agentShell);
+      // Branched on the member's SHELL, not just its OS: a gitbash Windows
+      // member cannot run Get-Content (apra-fleet-7dir.1.3).
+      const readResult = isPosixShell(isWindowsAgent, agentShell)
+        ? await strategy.execCommand(`cat "${absSettingsPath}" 2>/dev/null || echo "{}"`, LOCAL_FS_OP_TIMEOUT_MS)
+        : await strategy.execCommand(`Get-Content -Raw "${absSettingsPath.replace(/\//g, '\\')}" -ErrorAction SilentlyContinue`, LOCAL_FS_OP_TIMEOUT_MS);
       let current: any;
       try {
         current = JSON.parse(readResult.stdout.trim());
@@ -525,7 +597,7 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
     const paths = provider.permissionConfigPaths();
     try {
       for (let i = 0; i < paths.length; i++) {
-        await deliverConfigFile(strategy, agent.os ?? 'linux', agent.workFolder, paths[i], configs[i]);
+        await deliverConfigFile(strategy, agent.os ?? 'linux', agent.workFolder, paths[i], configs[i], agentShell);
       }
     } catch (e) {
       if (e instanceof ConfigDeliveryError) {
@@ -568,7 +640,7 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
 
   try {
     for (let i = 0; i < paths.length; i++) {
-      await deliverConfigFile(strategy, agent.os ?? 'linux', agent.workFolder, paths[i], configs[i]);
+      await deliverConfigFile(strategy, agent.os ?? 'linux', agent.workFolder, paths[i], configs[i], agentShell);
     }
   } catch (e) {
     if (e instanceof ConfigDeliveryError) {

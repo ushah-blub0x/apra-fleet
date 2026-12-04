@@ -79,7 +79,7 @@ Watch progress there rather than tailing raw stdout.
 
 | Flag | Short | Required | Default | Description |
 |---|---|---|---|---|
-| `--issue <ids>` | `-i` | yes | -- | Target issue ID(s), comma separated (e.g. `epic-1,epic-2`). Scope resolves via `bd list --parent <id>` -- see the epics section below. |
+| `--issue <ids>` | `-i` | yes | -- | Target issue ID(s), comma separated (e.g. `epic-1,epic-2`). Scope resolves to each id's full descendant subtree -- see the epics section below. |
 | `--members <ids>` | `-m` | yes | -- | Member IDs/names to use, comma separated. Members act as repo targets for parallelism. |
 | `--branch <name>` | `-b` | yes | -- | Sprint branch to develop on. Created from `--base` if it does not exist; reused as-is if it does. |
 | `--base <name>` | `-B` | yes | -- | Base branch the sprint branch is created from, and the branch the eventual PR targets. |
@@ -90,7 +90,7 @@ Watch progress there rather than tailing raw stdout.
 | `--role-map <json\|@file>` | | no | -- | JSON object mapping role -> member[], e.g. `'{"doer":["m1","m2"]}'`. Inline JSON or `@path/to/file.json`. |
 | `--viewer-port <port>` | | no | `8080` | Port for the local dashboard viewer. |
 | `--budget <usd>` | | no | unlimited | USD ceiling for this run's total estimated spend. |
-| `--dispatch-timeout-s <s>` | | no | `9000` | Per-dispatch time budget in seconds, applied as both the inactivity timeout and the hard ceiling on every agent dispatch (integ-test dispatch ceiling is 2x, regression-test ceiling is 3x). Minimum 60. Lower it for small sprints so a hung dispatch costs minutes, not 2.5 hours. |
+| `--dispatch-timeout-s <s>` | | no | `9000` | Per-dispatch total time budget in seconds -- the hard ceiling on every agent dispatch (integ-test dispatch ceiling is 2x, regression-test ceiling is 3x). Minimum 60. The inactivity/stall threshold used to detect a hung dispatch is derived from this value but capped separately at 30 minutes, so raising this budget for a large sprint does not also grant a stalled dispatch a correspondingly longer grace period before it is killed. Lower it for small sprints so a hung dispatch costs minutes, not 2.5 hours. |
 | `--sync` | | no | off | Synced topology mode (orchestrator-bracketed git sync): members may sit on differing HEADs but must share the same origin URL and pass a `bd dolt pull` probe. Omitted uses shared-workspace mode (all members on the same HEAD). |
 | `--help` | `-h` | | | Show the engine's help. |
 
@@ -154,15 +154,19 @@ bead that used `blocks` instead had `dependency_count: 5` and, once
 children were also parented under it, deadlocked completely.
 
 This also matters for launching a sprint: `fleet-sprint`'s `--issue <id>`
-flag resolves the sprint's scope via `bd list --parent <id>` internally --
-it only ever understands the `parent-child` hierarchy. A `blocked-by`-only
-manifest bead is invisible to fleet-sprint's scope filter no matter what you
-pass to `--issue`; only true children are picked up.
+flag resolves the sprint's scope by walking the `parent-child` tree down from
+`<id>` -- `bdListScoped()` fetches the whole project's beads once and does
+the descendant walk in memory, so every descendant at any depth is in scope
+(not just direct children), but nothing outside the parent-child hierarchy
+ever is. A `blocked-by`-only manifest bead is invisible to fleet-sprint's
+scope filter no matter what you pass to `--issue`; only true children are
+picked up. See `packages/apra-fleet-se/docs/fleet-sprint-cli-contract.md` for
+the full algorithm and worked examples.
 
 ## Recovering a wedged member reservation (launched via the supervisor)
 
-If a sprint was launched through the supervisor (`fleet-se serve`, `POST
-/api/sprints`) and its child process crashes or is killed, the supervisor's
+If a sprint was launched through the supervisor (`bin/serve.mjs`, installed
+as `fleet-se-serve`; `POST /api/sprints`) and its child process crashes or is killed, the supervisor's
 reservation ledger does **not** release that sprint's claim on its own during
 normal runtime -- only a supervisor restart, or an explicit operator call,
 clears it. Symptom: relaunching against the same member(s) is rejected with

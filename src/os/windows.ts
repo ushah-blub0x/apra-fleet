@@ -137,7 +137,7 @@ export class WindowsCommands implements OsCommands {
   }
 
   buildAgentPromptCommand(provider: ProviderAdapter, opts: PromptOptions): string {
-    const { folder, promptFile, sessionId, resuming, unattended, model, maxTurns, inv, agentName } = opts;
+    const { folder, promptFile, sessionId, resuming, unattended, model, maxTurns, inv, agentName, fork } = opts;
     const escapedFolder = escapeWindowsArg(folder);
     let instruction = `Your task is described in ${promptFile} in the current directory. Read that file first, then execute the task.`;
     if (inv) {
@@ -165,7 +165,15 @@ export class WindowsCommands implements OsCommands {
     if (provider.supportsMaxTurns()) {
       argList += ` --max-turns ${maxTurns ?? 50}`;
     }
-    if (sessionId && provider.supportsResume()) {
+    // apra-fleet-lmtg.2: fork mode seeds a NEW session from an existing one's
+    // transcript and must not also carry an ordinary resume/session-id flag
+    // (mutually exclusive intents), so it takes priority over the plain
+    // resume branch below. Absent a fork descriptor (or a non-fork-capable
+    // provider), behavior is unchanged.
+    if (fork && provider.supportsFork?.()) {
+      const ff = provider.forkFlag?.(fork.sourceSessionId, fork.newSessionId);
+      if (ff) argList += ` ${ff}`;
+    } else if (sessionId && provider.supportsResume()) {
       const rf = provider.resumeFlag(sessionId, resuming);
       if (rf) argList += ` ${rf}`;
     }
@@ -302,6 +310,26 @@ $merged | ConvertTo-Json -Depth 99 | Set-Content -Path $p -NoNewline;
     ].join('; ');
   }
 
+  gitCredentialHelperRemoveLegacyFile(): string {
+    // File only -- deliberately no `git config --unset-all`.
+    return `Remove-Item "$env:USERPROFILE\\.fleet-git-credential.bat" -Force -ErrorAction SilentlyContinue`;
+  }
+
+  gitCredentialHelperRead(label?: string): { command: string; path: string } {
+    // Unlike the POSIX branch, the label here is interpolated into a
+    // PowerShell double-quoted string AND a filename, so anything outside a
+    // safe slug alphabet is refused outright rather than escaped -- the same
+    // rule the fleet-sprint side applies in se-windows.mjs.
+    if (label !== undefined && !/^[A-Za-z0-9._-]+$/.test(label)) {
+      throw new Error(`Refusing to build a Windows credential-read command for unsafe VCS credential label '${label}' (allowed: letters, digits, '.', '_', '-').`);
+    }
+    const credFileName = label ? `.fleet-git-credential-${label}` : '.fleet-git-credential';
+    const credPath = `$env:USERPROFILE\\${credFileName}.bat`;
+    // `&` is PowerShell's call operator: without it a quoted path is echoed as
+    // a string literal rather than executed.
+    return { command: `& "${credPath}"`, path: credPath };
+  }
+
   gitCredentialHelperRemove(host: string, label?: string, scopeUrl?: string): string {
     const escapedHost = escapeWindowsArg(host).replace(/'/g, "''");
     const credFileName = label ? `.fleet-git-credential-${escapeWindowsArg(label).replace(/'/g, "''")}` : '.fleet-git-credential';
@@ -357,6 +385,11 @@ $merged | ConvertTo-Json -Depth 99 | Set-Content -Path $p -NoNewline;
 
   gitCurrentBranch(folder: string): string {
     return `try { git -C "${escapeWindowsArg(folder)}" branch --show-current 2>$null } catch {}`;
+  }
+
+  gitRemoteOrigin(folder: string): string {
+    const f = escapeWindowsArg(folder);
+    return `try { $u = git -C "${f}" remote get-url origin 2>$null; if (-not $u) { $u = git -C "${f}" config --get remote.origin.url 2>$null }; if ($u) { Write-Output $u } } catch {}`;
   }
 
   // --- Process management ---

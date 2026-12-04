@@ -2,6 +2,1247 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased] -- memory-contract/v1 skeleton complete: round-trip harness, CI drift guard, taxonomy, sign-off
+
+Sprint goal: turn the existing MCP knowledge-tool surface into the
+memory-contract/v1 skeleton (JSON Schemas, method contract, error taxonomy,
+round-trip validation against the live sqlite provider), as a single sprint /
+single PR. **Sprint verdict: PASS**, verified first-hand against the working
+tree rather than by closed-task count: all four contract layers (prose spec,
+JSON Schema 2020-12, MCP + OpenAPI bindings, conformance-suite hook) are
+present or explicitly stubbed with a named downstream owner; the
+provider-parameterized round-trip harness validates both request and
+response for every inventoried tool against the live handler and passes
+clean; the CI drift guard was proven live by a deliberate dry-run break
+(a hand-introduced diff was caught and reported, then the guard passed again
+once reverted); the degradation list (what JSON Schema structurally cannot
+verify) was handed off with named downstream ownership; and the pre-existing
+tool-surface-guard regression stayed green. Full generation is confirmed
+byte-identical on repeat runs with a clean working tree, and the full local
+test suite (unit plus workspace suites) passed with zero failures.
+
+What landed on top of the schema-generation work already described below:
+the error taxonomy with stable machine codes, and its projection into both
+the MCP-side error shape and an RFC 9457 Problem Details OpenAPI stub; a
+fixture corpus recorded from real, live tool calls (including ordered,
+stateful scenarios where a later call depends on an id minted by an earlier
+one); the round-trip validator that exercises every tool's real handler
+against its published request and response schema; a three-way roster guard
+that independently checks the real tool-registration surface, the
+generator's expected roster, and the schemas on disk agree, closing the gap
+where a generator's own hardcoded tool list can only notice a tool
+disappearing, never a new one going unrostered; response schemas widened to
+match the real multi-block response envelope (an optional onboarding
+preamble and nudge alongside the payload, each with optional annotations)
+while keeping the decoded payload shape itself just as strict as before; and
+a self-review sign-off recording the per-layer verdict and the explicit
+scope handed to each downstream owner. See
+`docs/memory-contract-v1-roundtrip-and-handoff.md` for the full design of
+the round-trip harness, the drift guard, the taxonomy-to-wire projection, and
+the handoff boundary, and `docs/memory-contract-v1-generator-design.md` /
+`docs/memory-contract-v1-inventory-notes.md` for the schema-generation and
+inventory-level notes referenced below.
+
+```
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $33.2868.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.0813 across 3 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 45 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+```
+
+Carried forward as backlog (deliberately deferred, not blocking): the
+directive-activation absence scan currently runs only in the generator's
+strict check mode and is not wired into the plain write path; the two
+copies of the beads-export shrink guard (the standalone script and its
+inline copy invoked from the auto-sprint export step) have no equivalence
+test proving they stay in sync; several response-body fields that are typed
+as unconstrained JSON already have a known TypeScript shape available and
+could be tightened; the scratch dump writers used for ad-hoc beads listing
+still target the repo root instead of a temp directory; and the repo-path
+quoting in the auto-sprint export shrink guard command could be hardened
+further. A periodic sweep of this file's own carried-forward lists, to
+correct any item that has since landed, is itself tracked as backlog work.
+
+A full regression pass was also run this cycle as an informational,
+non-gating check and surfaced pre-existing, already-tracked breakage
+unrelated to this sprint's own changes: a set of integration-suite files
+failing for reasons predating this sprint, a single-file test-suite time
+budget exceeded by a number of files, one real-time watchdog test failing on
+replay-drift after the watchdog itself fired correctly, and a smoke-test run
+blocked before completion by a permission classifier declining to seed a
+credential during setup. None of these are new; each was already tracked
+from a prior pass and was reconfirmed rather than duplicated.
+
+## [Unreleased] -- memory-contract/v1 schema generation, postprocess hardening, and test stabilization
+
+Sprint goal: turn the existing MCP knowledge-tool surface into the
+memory-contract/v1 skeleton (JSON Schemas, method contract, error taxonomy,
+round-trip validation against the live sqlite provider), as a single sprint /
+single PR. **Sprint verdict: FAIL**, judged against the epic's own acceptance
+criteria rather than closed-task count: no round-trip validator exists yet
+(the epic's own stated exit criterion), no CI drift guard was wired, and the
+fixture corpus directory is still empty. `bindings/mcp/` now holds 23
+committed tool definitions (commit `fcccf19f`, one per inventoried tool);
+`bindings/openapi/` remains an unowned empty stub. See
+`docs/memory-contract-v1-generator-design.md` for the full design of what did
+land.
+
+What landed: the zod-to-JSON-Schema generation path was selected, proven
+against every hard construct in the surface (discriminated unions, closed
+enums, optional/nullable/nullish, recursive references, tuples), and wired
+into a `contract:generate` script that emits metaschema-validated draft
+2020-12 request and response schemas for all 23 inventoried tools, with a
+demonstrated byte-identical re-run guarantee. The deterministic postprocess
+step that normalizes the generator's raw output to 2020-12 (dialect
+declaration, `definitions`-to-`$defs` renaming, exclusive-bound numeric
+form, tuple encoding) was hardened to be container-aware when repointing
+`$ref` pointers, so a data field that happens to be named "definitions" is
+no longer mistaken for a schema container and incorrectly rewritten. A claim
+recorded earlier in this cycle -- that a real response carrying a display
+preamble would fail its own published response schema -- does not hold for
+any of the 23 inventoried kb_*/code_* tools: `wrapTool`'s onboarding preamble
+and nudge suffix only ever attach when the tool result is non-JSON
+(`isJsonResponse` false), all 23 kb_*/code_* handlers return
+`JSON.stringify(...)`, and the nudge-suffix path is gated to `register_member`
+and `execute_prompt` (`src/services/tool-registry.ts`, `src/services/onboarding.ts`). The
+published single-text-block response schemas are still narrower than the real
+three-block `wrapTool` envelope in general -- `register_member`,
+`execute_prompt`, and any future non-JSON-returning tool can still trigger
+it, and that gap is exactly what the still-missing round-trip validator is
+meant to catch -- but it is not reachable through the 23 tools this contract
+actually covers. Also fixed: a real
+port-selection bug where an OS-assigned ephemeral port could land in a
+client fetch implementation's blocked-port list, and the beads-export commit
+guard's argument-passing bug in its inline copy. The `apra-pm` test suite
+now also runs from the root local test command, and several subprocess-
+spawning tests had their timeouts raised to real subprocess cost to stop
+flaking under a loaded full-suite run.
+
+```
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $26.8852.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.0473 across 2 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 31 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+```
+
+Carried forward (still open, core to the memory-contract/v1 deliverable): the
+error taxonomy with stable machine codes and its projection into MCP error
+payloads and the OpenAPI stub, the round-trip fixture corpus and its
+provider-parameterized validator (the sprint's stated exit criterion), the CI
+drift guard, and the final self-review/sign-off checklist. Two items
+previously carried forward here have since landed in later cycles of this
+same continuing sprint and are no longer open: the MemoryProvider method
+contract (`methods.json`, commit `c4161584`) and MCP binding definitions for
+every inventoried tool (`bindings/mcp/`, commit `fcccf19f`).
+
+**Correction (all four items above have since landed):** every item this
+paragraph lists as still open has since landed in a later cycle of this same
+continuing sprint -- see the newest entry at the top of this file for the
+error taxonomy and its wire/OpenAPI projection, the round-trip fixture
+corpus and its provider-parameterized validator, the live CI drift guard,
+and the completed self-review/sign-off checklist. None of the four remain
+open.
+
+## [Unreleased] -- memory-contract/v1 inventory and test-suite stabilization
+
+Sprint goal: turn the existing MCP knowledge-tool surface into the
+memory-contract/v1 skeleton (JSON Schemas, method contract, error taxonomy,
+round-trip validation against the live sqlite provider), as a single sprint /
+single PR. **Sprint verdict: FAIL** (a final reviewer dispatch stalled and
+could not be repaired after retry; no PASS was reached).
+
+What landed: the contract-surface inventory (`memory-contract/v1/INVENTORY.md`)
+was corrected and hardened against several inaccuracies found during
+cross-checking against the real code (a tool-call-site miscount, an
+incomplete list of dropped HTTP query filters, a mis-stated anchoring claim,
+and an unflagged teardown-method-naming/extra-parameter asymmetry between the
+two provider implementations -- see `docs/memory-contract-v1-inventory-notes.md`
+for the durable findings). A baseline verification pass was recorded. A
+correctness bug was fixed in the automated beads-export commit guard, which
+could previously let a divergent local export silently replace the
+committed issue-id set while the exported file grew in size (a size-based
+check would not have caught it); the guard now compares id sets. The root
+local test runner now also runs the `apra-pm` suite (previously reachable
+only via CI's explicit `--prefix` invocation), and several tests that spawn
+real subprocesses (git clone, PowerShell, an external CLI) had their
+timeouts raised to real subprocess cost so they stop flaking under a loaded
+full-suite run; a real port-selection bug was also fixed where an
+OS-assigned ephemeral port could land in a client fetch implementation's
+blocked-port list. The zod-to-JSON-Schema generation path and its
+deterministic per-tool schema emit also landed: the `contract:generate`
+script emits metaschema-validated draft 2020-12 request and response schemas
+for all 23 inventoried tools (46 documents in memory-contract/v1/schemas/),
+with a demonstrated byte-identical re-run guarantee.
+
+Carried forward (still open, core to the memory-contract/v1 deliverable):
+the error taxonomy with stable machine codes and its projection into MCP error
+payloads and the OpenAPI stub, the round-trip fixture corpus and its
+provider-parameterized validator (the sprint's stated exit criterion), the CI
+drift guard, and the final self-review/sign-off checklist.
+
+**Correction: all of the above have since landed** in a later cycle of this
+same continuing sprint -- see the newest entry at the top of this file.
+
+Deploy could not be completed during this sprint: repeated attempts were
+blocked either by the runbook's own active-sprint safety gate (deploying
+while this sprint's own dispatch was still the active sprint) or by an `npm
+ci` failure unlinking a native `rollup` binary on Windows, which the existing
+lock-clearing preflight script does not detect (it only scans for orphaned
+`esbuild` holders). A regression pass afterward also could not run, blocked
+on missing command-allowlist entries for its own harness.
+
+```
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $28.4659.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.0000 -- no integ-test-runner dispatch ran this sprint (no playbook found, or deploy never succeeded).
+Pricing source: all 39 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+
+## [Unreleased] -- fleet-sprint: a finished sprint with deferred beads no longer aborts as stalled, and a permission-scope git rejection stops spinning the sprint
+
+Sprint goal: three independent reliability fixes to the fleet-sprint
+orchestrator, all triggered by real observed sprints that either aborted or
+spun despite the underlying work already being complete.
+
+What shipped:
+
+- **A sprint whose only remaining beads are deliberately deferred now exits
+  PASS instead of aborting stalled.** The cycle-evaluation/stall-detection
+  logic now shares the exact same deferred-bead partitioning the dispatcher's
+  ready-work query already used, so the two views of "is there still work to
+  do" cannot drift apart. Deferred beads are named explicitly on every
+  terminal surface (exit line, typed error, final-verdict prompt, sprint
+  analysis artifact) instead of silently inflating an "open" count. A second,
+  independent short-circuit exits the cycle loop as soon as every configured
+  sprint root/target bead is already closed -- covering the case where the
+  root closes as a side effect of something other than the review verdict --
+  while still guaranteeing a genuinely fresh re-review gets its chance first.
+- **Pushing a change under a repo's workflow-automation path no longer
+  permanently fails a sprint.** The GitHub credential-minting path now
+  requests the fine-grained permission that gates pushes to
+  workflow-automation files on every access level that can push, and a
+  mint-time rejection because the broader installation was never granted
+  that permission now surfaces as a named, actionable operator referral
+  instead of the raw API error or a silent downgrade. A push rejected for
+  lacking that permission is now classified as a distinct, non-retryable
+  permission-scope failure -- ahead of the generic failure-pattern
+  precedence, so it can no longer be misread as a routine divergence -- and
+  the orchestrator no longer wastes a self-heal-and-retry cycle attempting to
+  re-mint the identical doomed credential. A completed dispatch whose work is
+  committed locally but whose publish push hits this exact wall is now
+  reported as "work done, publish blocked" and excluded from re-dispatch for
+  the rest of the sprint, rather than being marked failed and re-dispatched
+  every remaining cycle against a gap no retry can close. A pre-dispatch
+  preflight warns before dispatch when a branch touches a workflow-automation
+  path and the credential in effect won't carry the push, so the operator
+  referral surfaces before the wasted work, not just after.
+- **A brand-new sprint branch no longer fails its first sync on a doomed
+  pull-rebase.** The post-dispatch sync step previously assumed the remote
+  already had the sprint branch and ran a pull-rebase that always failed with
+  a "remote ref not found"-shaped error on a branch that had never been
+  pushed yet. That exact, unambiguous error is now recognized and shared
+  between the pre- and post-dispatch sync steps: it skips the conflict-
+  resolution ladder entirely and retries the push directly (which creates the
+  branch on the remote), while a genuine divergence -- caught by the same
+  retry being rejected because a concurrent writer already published the
+  branch -- still raises the typed divergence error exactly as before.
+
+Filed as follow-up (deliberately left open, not closed by this pass -- none
+block this sprint's own acceptance criteria):
+
+- The permission-scope "publish blocked" state is recorded internally but not
+  yet surfaced anywhere a human/dashboard/report actually reads it beyond the
+  log line, so a sprint that is entirely publish-blocked still ends as a
+  generic stalled verdict with the referral visible only in the log.
+- The dispatch-outcome path that classifies and carries over a
+  permission-scope-blocked streak has no direct test coverage of its own
+  (only the underlying predicate it calls is tested), so this remains an open
+  gap rather than a verified behavior.
+- The real GitHub.com verification of a live workflow-permission push (as
+  opposed to the local-bare-repo equivalent this pass verified against) is
+  still an outstanding manual/operator step.
+- Personal-access-token-mode members are deliberately excluded from the new
+  workflow-permission preflight (a PAT's granted scopes aren't derivable from
+  the registry today), so they still only learn about a missing scope from
+  the rejection itself, not a warning beforehand.
+- Regression carry-over (informational only -- does not gate this sprint's
+  verdict): the real-bd regression suite and smoke test could not run this
+  pass because the sandbox permissions required to drive them were not
+  granted; no carry-over bead beyond the existing permissions gap was filed.
+
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $28.7423.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.3375 across 2 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 32 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- fleet-se supervisor: resolves, displays and enforces its beads tracker identity
+
+- **The supervisor now knows which `.beads` it runs against.** `bin/serve.mjs`
+  walks up from its cwd (or the new `--beads-dir <path>` flag, which accepts
+  the project folder or its `.beads` dir) to the project's `.beads` before
+  binding its port. No reachable `.beads` (or a failing `bd where` there)
+  is a loud startup WARNING that names the fix, not an exit: the supervisor
+  runs with its identity unknown (`beads: null` + `beadsWarning` on
+  `/api/health`, an amber `Beads: NOT RESOLVED` dashboard line, sprints
+  launched without `--expect-beads`) until `GET /api/health?refresh=1`
+  recovers it; only a nonexistent `--beads-dir` is a startup error. The
+  resolved identity (`.beads`
+  dir, prefix, `sync.remote`, git origin) is logged once at startup, exposed
+  as `beads` on `GET /api/health` (`?refresh=1` re-probes), shown as a header
+  line on the dashboard, and recorded as `beads` on every launched sprint's
+  ledger entry (its prefix shows on the sprint card).
+- **Every sprint the supervisor launches is told what to expect.** Sprint
+  children now run from the resolved project root and receive
+  `--expect-beads <json>` (`beadsDir`/`prefix`/`syncRemote`/`repoRemote`), so
+  the engine can verify each member's own `bd where` against the same
+  tracker instead of silently dispatching at whatever a member's cwd
+  happens to resolve. Nothing sets `BEADS_DIR`; nothing is persisted.
+- **Engine: identity MISMATCH is fatal, an unresolved probe is a warning.**
+  `verifyBeadsIdentity` aborts (`BeadsIdentityError`, reason `MISMATCH`)
+  only on a field that resolved on both sides and differs. A member whose
+  `bd where` fails, whose `sync.remote` is unset or whose git `origin` is
+  missing gets a `[beads-identity] WARNING:` line naming the member, field,
+  probe, error and the fix; that field is not compared and the sprint
+  proceeds. The published `beadsIdentity` state carries `warnings` and a
+  per-member `unresolved` list (rendered as "?" cells and warning rows in
+  the viewer); the CLI banner's pre-flight probe warns instead of exiting.
+
+## [Unreleased] -- fleet-sprint: child-bead creation refuses an id collision instead of silently overwriting
+
+Sprint goal: close the hole where creating a child bead at an id that
+already belongs to an existing bead (open or closed) silently overwrote
+that bead's content in place, rather than failing loudly -- and land it as
+two independent fixes, since patching only the trigger would have left the
+underlying creation path unguarded.
+
+What shipped:
+
+- **Every explicit-id child-bead create now probes before creating.** The
+  single seam every proposed follow-up task flows through checks for an
+  existing occupant at the target id first and refuses (releasing the
+  reservation, throwing loudly) rather than letting `bd create --id` run
+  into a silent overwrite. The probe's own failure path fails closed: an
+  unrecognized or unparseable outcome is treated as "unknown, do not
+  assume free," not as an implicit green light.
+- **The id allocator's floor computation now counts closed children.** The
+  read that seeds the very first allocation under a parent previously
+  excluded closed issues by default, so once every child under a parent
+  was closed the floor silently reset to 0 and the allocator re-minted
+  already-used ids -- the actual trigger that produced the collision this
+  epic exists to prevent. Both fixes land together and are independently
+  verified; neither alone closes the hole.
+- **Reservation lifecycle hardening**: the allocator's reservation is
+  confirmed as soon as the create lands and is never released again after
+  that point, even if the follow-up parent-link update or the confirm call
+  itself fails -- releasing an id that already genuinely exists would hand
+  it out again and reproduce the same collision.
+- **A new mechanical CI guard** (in the same family as the repo's existing
+  shell-command/dolt-literal/unbracketed-push guards) enforces that no
+  other module in the scanned set dispatches a bead-creation command
+  outside the one guarded seam, using a content-shape rule (robust to a
+  renamed helper or wrapped call) rather than an identifier-matching rule
+  (trivially defeated by one). A related lexing gap shared by several of
+  these guards -- a regex literal containing a quote or apostrophe could
+  desync a source-text scanner's comment/string masking -- was fixed once,
+  in the shared helper every guard in the family now reuses.
+
+Filed as follow-up (deliberately left open, not closed by this pass --
+none block this fix's own acceptance criteria):
+
+- apra-fleet-btj9.11 / .12 (P3) -- the collision probe's failure
+  classification is brittle at both ends: against a legacy server response
+  shape a genuinely free id can fail closed, and a zero-exit but
+  unrecognized payload shape can be misread as free.
+- apra-fleet-btj9.13 / .14 (P3) -- the best-effort follow-up-task fallback
+  path can mislabel and duplicate a finding when the underlying create
+  actually landed.
+- apra-fleet-btj9.15 / .16 (P3) -- the new guard is not yet wired into the
+  cross-guard coverage matrix, and some stale test recordings elsewhere
+  still emit unrelated drift noise.
+- Regression carry-over (informational only -- does not gate this sprint's
+  verdict): the real-bd regression suite and smoke test both failed on a
+  dispatch stall in this pass; no new carry-over bead was filed from it.
+
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $58.8740.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.2723 across 5 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 47 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- Stall detector: per-dispatch inactivity threshold, decoupled exec timer, adaptive probe cadence
+
+Sprint goal: fix the stall detector so it honours each dispatch's own
+`timeout_s` instead of a single global env-var threshold, decouple the
+exec-level rolling timer per provider so it stops acting as a sloppier
+version of the total-duration ceiling for providers whose exec channel is
+silent mid-turn, and reduce probe overhead on long-threshold entries with an
+adaptive polling cadence.
+
+What shipped:
+
+- **Per-dispatch stall threshold.** `StallEntry` now carries its own
+  `thresholdMs`, threaded from the dispatch's `timeout_s` at every add/update
+  call site in the dispatch tool, so a caller's declared timeout genuinely
+  drives when that dispatch is judged stalled instead of a single
+  process-wide default. The threshold-clamp formula was also corrected so
+  the orchestrator-authored (trusted) baseline is never capped by the
+  ceiling meant to bound the model-authored (untrusted) pending-tool
+  timeout -- only the untrusted contribution is capped; the trusted baseline
+  competes with it via a max/min combination, so a legitimately long
+  declared timeout is never silently shortened.
+- **Exec-level rolling timer decoupled per provider.** Each provider adapter
+  now declares, as a required capability, whether its exec-level inactivity
+  timer should be sized from the dispatch's `timeout_s` or instead pinned to
+  the total-duration ceiling (`max_total_s`). Providers whose exec channel is
+  a real mid-turn liveness signal (or whose only stall signal at all is this
+  timer) keep the `timeout_s`-sized rolling deadline; providers whose exec
+  channel is silent mid-turn and would otherwise suffer false kills switch to
+  the ceiling-derived timer, relying on transcript-based stall detection as
+  their real stall signal instead. An absent total ceiling falls back to a
+  large-but-finite sentinel rather than an effectively-infinite timeout,
+  because an out-of-range timer delay does not wait forever -- it fires
+  almost immediately.
+- **Adaptive stall probe cadence.** The stall detector now polls each tracked
+  entry on a cadence scaled to that entry's own threshold (floored at the
+  loop's own tick interval, capped at five minutes), instead of polling every
+  entry every tick regardless of its threshold. A tick that gates out a
+  probe performs no stall evaluation for that entry at all. New observability
+  fields on each poll-tick log line report probes issued, probes skipped, and
+  the computed probe interval per entry.
+- **Dispatch inactivity budget split from the total ceiling.** Fleet-sprint
+  role dispatches now derive a distinct inactivity-timeout budget (capped at
+  30 minutes) from the total-duration budget, rather than reusing the total
+  ceiling as the inactivity threshold -- a role with a large total budget no
+  longer gets a correspondingly large grace period before a stalled session
+  is detected.
+- Documentation (`docs/features/stall-detector.md`,
+  `docs/stall-detector-resilience.md`, and the fleet-sprint architecture doc)
+  updated to describe the per-dispatch threshold, the per-provider exec-timer
+  source, and the inactivity/total-ceiling split as current behavior.
+
+Carried forward (deliberately left open, not closed by this sprint):
+
+- An integ-cycle run failed to return a schema-valid report after exhausting
+  its repair attempts; disposed as unrelated to this sprint's diff (a
+  schema-validation failure class, not a stall-detector kill) but the lost
+  integration signal for that cycle is tracked as follow-up.
+- A final-review dispatch was found to have compared against a stale local
+  base-branch revision rather than the remote's current tip; tracked as
+  follow-up to make that check itself more robust.
+- Hub/member clock skew immunity for the stall detector, and a working
+  mid-turn stall signal for one provider that currently has none, remain
+  open, lower-priority follow-ups from earlier sprints.
+- A post-verdict regression pass failed with a stall-detector-driven dispatch
+  abort; informational only, did not gate this sprint's verdict, and carries
+  over as backlog.
+
+### Cost analysis
+
+```
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $54.3312.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.8319 across 6 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 71 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+```
+
+## [Unreleased] -- planner/plan-reviewer catch decompositions that contradict a bead's own NOTES corrections
+
+Sprint goal: fix a real, observed failure mode where a sprint decomposed a
+bead into children that were faithful to its original DESCRIPTION but
+silently contradicted corrections already recorded in that bead's own NOTES
+history -- caught only by a manual adversarial review, not by the normal
+plan/review loop.
+
+What shipped:
+
+- **Planner reads NOTES before decomposing.** Before decomposing any bead
+  with a non-empty NOTES section, the planner role now reads NOTES in full,
+  chronologically, and treats a later correction/amendment/supersession entry
+  as authoritative over the DESCRIPTION passage it contradicts, rather than
+  decomposing from DESCRIPTION alone.
+- **Plan-reviewer gains an independent safety-net check.** A new review
+  criterion flags a child whose content contradicts a correction recorded in
+  its parent's NOTES; a CHANGES_NEEDED finding of this kind must quote the
+  exact conflicting text from both the parent's correction and the child's
+  contradicting passage, so the finding is falsifiable by inspection rather
+  than a vague "may not be aligned" assertion.
+- **A tooling-computed staleness signal**, independent of the model
+  remembering to check: once per planning phase, the engine now flags any
+  in-scope bead whose NOTES were updated after its most recently created
+  child, and surfaces that as an advisory note in both the planner's and the
+  plan-reviewer's dispatch context. The signal never blocks planning and
+  degrades silently to the prior prompt-only behavior on any lookup failure.
+  See `docs/planner-plan-reviewer-notes-staleness.md` for the full design,
+  including a known limitation (the signal currently only considers a bead's
+  *open* children, so it can miss or misfire once children close) and a note
+  on two beads-health-gate test scenarios that are flaky only under full test
+  concurrency -- both left open as low-priority backlog rather than papered
+  over in this change.
+
+Deploy could not be verified end-to-end this sprint: the sandbox smoke step
+failed for an environmental reason (the `node` binary resolved from `PATH`
+predated the `node:sqlite` built-in the fleet server now requires), not a
+code or runbook defect. Re-run once the environment resolves a supported
+Node version.
+
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $3.5589.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.0000 -- no integ-test-runner dispatch ran this sprint (no playbook found, or deploy never succeeded).
+Pricing source: all 7 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- runner.js structural refactor epic closed out: independent end-to-end verification, security tracing, final hardening
+
+Sprint goal: close epic apra-fleet-3swo (the runner.js strangler-fig
+decomposition, dispatch-engine consolidation, and productization work) with
+an independent, from-scratch verification pass against the whole
+`main..branch` diff -- not a re-statement of an earlier sprint's own PASS
+claim -- plus land the last round of hardening findings before closure.
+
+What shipped:
+
+- **Epic apra-fleet-3swo closed, all 70 children closed.** Independent
+  verification (re-derived from source, not read off the diff) confirmed the
+  central claims: `runner.js` 11,849 -> 3,118 lines with 44 new
+  `fleet-sprint/*.mjs` modules covering every module the epic named and all
+  twelve `phases/*.mjs` files, zero files deleted. All 13 sprint roles route
+  through the single `dispatchRole(ctx, roleName, opts)` engine;
+  `inline-ladder-guard.checkModules({})` live-scanned 57 files with 0
+  violations -- the load-bearing proof that no role dispatches twice.
+- **Security/failure-path tracing** across the sprint's new surfaces: the
+  `vcs_credential_exec` server-side credential handoff (the token never
+  enters any returned field, including a thrown dispatch error's message; an
+  OS/shell with no credential-read implementation hard-fails with
+  `unsupported_member_os` rather than degrading to a credential-less
+  dispatch), the structured `provision_auth`/`provision_vcs_auth` responses
+  (traced end-to-end through `wrapTool`'s `structuredContent` passthrough
+  into the outcome check that branches on it), `install --force`'s
+  stop-registered-service-then-escalate kill path, and the sandbox-deploy
+  port-allocation-race retry ladder (bounded retries, gated on a proven
+  conflict only).
+- **The legacy `readMemberVcsCredentialToken` prose-scraping credential-read
+  path is fully retired from production** -- every caller now routes through
+  `vcs_credential_exec`. `buildCredentialReadCommand` (its per-shell command
+  string builder) is kept as `vcs_credential_exec`'s own in-process building
+  block and stays exported and tested.
+- **Test suite, run independently rather than trusted from the sprint's own
+  claim**: root `npx vitest run` -- 322 files / 4581 tests passing, 0
+  failures. `packages/apra-fleet-se npm test` -- 3104 tests, 0 failures,
+  including the long phase4 move-only-completeness `ANCHOR_DESYNC` probe.
+  `packages/apra-fleet-se/scripts/check-generic-boundary.mjs` (this repo's
+  lint-equivalent gate for the generic engine boundary) -- 77 engine files
+  scanned, 0 apra-fleet-specific assumptions found.
+
+Filed as follow-up during this closing review (deliberately left open, not
+closed by this pass -- see "Carried forward" in the sprint analysis
+artifact):
+
+- apra-fleet-3swo.73 (P2) -- an integ-test-runner schema-repair exhaustion
+  currently produces a schema-invalid report indistinguishable from a real
+  test failure; only the `infra` degrade class maps to an inconclusive
+  record today.
+- apra-fleet-3swo.74 (P2) -- a PowerShell inline vcs-token escaping gap.
+- apra-fleet-3swo.75 / .76 / .77 (P3) -- a sprint-analysis cycle undercount,
+  stale emoji-prefix test doubles, and a `provisionFailed` fail-open edge
+  case.
+- Regression carry-over (informational only -- does not gate this sprint's
+  verdict): apra-fleet-x0mr (nested golden-transcript/mock-sprint sub-suite
+  budget overrun) and apra-fleet-wzmv (a bare `phase4-move-only-completeness`
+  failure), both newly filed from the real-bd regression suite;
+  apra-fleet-eft.17, apra-fleet-j48h, and apra-fleet-jz2m (pre-existing
+  tracking beads) updated with fresh evidence rather than duplicated.
+
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $113.2537.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $1.5799 across 10 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 100 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- runner.js structural refactor complete: monolith to modules, dispatch engine fully migrated
+
+Sprint goal: finish the strangler-fig decomposition of
+`fleet-sprint/runner.js` -- extract every module the epic named, collapse
+all hand-written per-role dispatch ladders onto the `dispatchRole(ctx,
+roleName, opts)` engine, and slice `runSprintCycle`'s body into
+`phases/*.mjs` with move-only discipline, verified byte-identical against a
+golden transcript.
+
+What shipped:
+
+- **`runner.js` decomposition is complete.** The file went from 11,849 lines
+  on `main` to 3,118 lines (189,158 bytes) at this branch's tip, with 44 new
+  `fleet-sprint/*.mjs` modules (including all twelve `phases/*.mjs` files and
+  every module the epic named: `vcs-auth`, `git-sync`, `coordination`, `kb`,
+  `beads-scope`, `beads-transitions`, `member-target`, `role-policies`,
+  `sprint-args`, `worklists`, `prompts`, `sprint-state`). No files were
+  deleted; `runner.js` is now a composition root plus a facade that
+  re-exports every symbol its importers and mock-sprint test fixtures rely
+  on.
+- **All 13 sprint roles now dispatch through the single `dispatchRole`
+  engine**, reading `role-policies.mjs`'s data table -- zero hand-written
+  inline `agent()` dispatch ladders remain. `inline-ladder-guard.mjs` is now
+  a live check across every role.
+- **Move-only discipline held for the entire slice**: across the full
+  twelve-phase extraction and the thirteen-role dispatch-engine migration,
+  the golden mock-sprint transcript fixture changed on exactly two lines,
+  and only because the plan-reviewer schema intentionally grew a new field.
+- **Every role's dispatch watchdog is now explicit and reasoned**
+  (`role-policies.mjs`): all 13 roles declare `watchdog()` or `noWatchdog()`
+  with a stated rationale, and each armed watchdog resolves against its own
+  row's hard elapsed ceiling rather than a shared inactivity budget.
+- **Pre-sprint validation refusals are now typed** (`PreSprintValidationError`)
+  with a frozen reason vocabulary, replacing an untyped `Error`
+  distinguishable only by prose.
+- **The plan-reviewer contract carries a structured, per-bead `findings`
+  array** alongside free-text `notes`, and contested-bead routing now reads
+  it directly instead of prose-scraping `notes`.
+- **`vcs_credential_exec` gained an inside-caller-quotes substitution mode**
+  (`{{vcs_token_inline}}`) alongside the existing bare `{{vcs_token}}`
+  placeholder, so a caller needing the token inside its own quoted string no
+  longer has to choose between double-escaping and a broken command; token
+  redaction now also covers a dispatch failure's thrown-error message, not
+  just successful stdout/stderr.
+- **Fixed:** `install --force` no longer races a service-manager-managed
+  server's automatic relaunch -- it stops the registered service first and
+  only escalates to a direct kill when the same pre-stop pid is still alive
+  afterward.
+- **Fixed:** the sandbox deploy helper's OS-assigned-port allocation race
+  (bind failure when a concurrent process claims a just-released port
+  number) is resolved: conflicts are tagged only when proven (a grace-window
+  poll, not a single probe), retries are bounded, and re-allocation excludes
+  both the lost port and its adjacent neighbors.
+- **Fixed:** a crossing sync-bracket close now preserves the bracketed
+  body's own error as `cause` on the mutual-exclusion error it raises,
+  instead of discarding it.
+- **Fixed:** `resultText()` now skips a user-audience onboarding/welcome-back
+  display banner instead of reading it back as if it were the tool's own
+  output.
+
+Carried forward (correctly left open, low priority): the Phase 5
+credential-helper retirement work that routes remaining callers off the
+legacy prose-scraping credential-read path and deletes it -- the new
+server-side credential handoff is live, but the old path still has callers
+pending migration.
+
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $30.6928.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.1322 across 1 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 27 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- runner.js module decomposition: dispatch engine fully migrated, Phase 4 residual chain mostly landed (sprint FAILED -- scope incomplete, full test gate red)
+
+Sprint goal: continue the strangler-fig decomposition of
+`fleet-sprint/runner.js` -- collapse the remaining hand-written per-role
+dispatch ladders onto the `dispatchRole(ctx, roleName, opts)` engine, and
+keep slicing `runSprintCycle`'s body into `phases/*.mjs` modules with
+move-only discipline.
+
+What shipped:
+
+- **All 13 sprint roles now dispatch through the single `dispatchRole`
+  engine** (`dispatch-role.mjs`) reading `role-policies.mjs`'s data table --
+  zero hand-written inline `agent()` ladders remain for planning or
+  execution dispatch. `inline-ladder-guard.mjs` is now a live check across
+  every role instead of the inert placeholder it was while no role had been
+  migrated.
+- **`runSprintCycle` is now composed from twelve `fleet-sprint/phases/*.mjs`
+  modules**, one per phase (Ensure Sprint Branch, Plan, Replan, Develop,
+  Review, Deploy, Integ Test, Re-Review, Final Review, Regression Test,
+  Harvest, Publish PR), in that fixed order; `runner.js` itself is now a
+  composition root plus facade, down from roughly 11,700 to about 4,000
+  lines. Six more extraction modules landed in the same residual chain:
+  `git-topology.mjs`, `member-sync.mjs`, `member-provisioning.mjs`, plus the
+  facade-completeness scaffolding that carries the chain to its final
+  composition-root gate. That gate (`scripts/phase4-moveonly-probe.mjs`) now
+  runs end to end and passes. A further six extraction modules landed after
+  this entry was first drafted -- `beads-children.mjs`, `sprint-report.mjs`,
+  `newtask-text.mjs`, `round-session.mjs`, `dispatch-failure.mjs`, and
+  `fatal-diagnostics.mjs` -- closing out the extraction slate that was still
+  tracked as remaining.
+- **Fixed:** `install --force` no longer races a launchd/systemd-managed
+  server's automatic relaunch. It now stops the registered service first
+  (graceful `ServiceManager.stop()`), and only escalates to a direct kill
+  signal when the same pre-stop pid is still alive afterward -- a pid that
+  appears only after the stop is reported as a supervisor relaunch (with the
+  platform's service-stop command) instead of being signalled forever.
+- **Fixed:** the fleet-sprint VCS-auth self-heal outcome check now reads the
+  provisioning tool's structured `ok` result first, falling back to legacy
+  prose matching only when structured content is absent -- closing a false-
+  success reading that a retired prose marker could previously produce.
+- **Fixed:** `resultText()`, the shared MCP result-text helper every
+  fleet-sprint dispatch caller reads, now skips a user-audience onboarding
+  or welcome-back display banner that `tool-registry.ts`'s `wrapTool()` may
+  prepend ahead of the real tool result (or append a nudge banner after it),
+  instead of always reading `content[0]`. This closes a window where a
+  caller could read the banner text back as if it were the tool's own
+  output on a first-run or welcome-back dispatch; empty/missing-content and
+  all-banner cases still return `''`, unchanged.
+- **Fixed:** `vcs_credential_exec`'s token redaction now also runs on a
+  dispatch failure's thrown-error message, not just on successful
+  stdout/stderr -- closing a leak path where a failed credentialed command
+  could otherwise echo the plaintext token back through its own error text.
+- **Fixed:** the guarded-module registration completeness check now compares
+  full relative paths instead of bare filenames, closing a collision where a
+  newly nested module (e.g. `phases/index.mjs`) could silently ride on an
+  unrelated top-level module's registration.
+- **Fixed:** a shared dispatch call-site source scanner now skips comments
+  before extracting object-literal text, closing a hazard where an
+  apostrophe inside a comment could swallow the rest of the scanned file.
+- **Every role's dispatch watchdog is now explicit and reasoned**
+  (`role-policies.mjs`): the policy normalizer no longer silently defaults a
+  role's watchdog to disarmed, and all 13 roles now declare `watchdog()` or
+  `noWatchdog()` with a stated rationale. `deployer`, `integ-test-runner` and
+  `regression-test-runner` are newly ARMED (a deliberate behaviour change) as
+  long, unattended, single-dispatch phases with no other client-side
+  kill-path -- operators now see those three phases aborted by the
+  client-side watchdog if they hang, instead of running unbounded. Each
+  armed role's watchdog resolves against its own row's hard elapsed ceiling
+  (`maxTotalS`, e.g. `INTEG_MAX_TOTAL_S`/`REGRESSION_TEST_MAX_TOTAL_S`), not
+  a shared inactivity budget, so operators see a long phase bounded by its
+  own intended ceiling rather than aborted early against an unrelated
+  shorter budget.
+- **Pre-sprint validation refusals are now typed**
+  (`PreSprintValidationError`, a `WorkflowError` subclass) with a frozen
+  reason vocabulary (`TARGET_NOT_VISIBLE`, `NOTHING_TO_DO`,
+  `CYCLE_REPAIR_FAILED`, `DEADLOCKED`). This flips
+  `isTerminalSprintFailure()` from false to true for these refusals, so the
+  supervisor watchdog now reports them as FINISHED (with the refusal reason)
+  instead of CRASHED. The human-readable refusal messages are unchanged byte
+  for byte.
+- **Fixed:** `execute_prompt`'s `fork` argument now normalises once before
+  both its mutual-exclusivity check and its fork-id resolution, so
+  `fork: ''` or a whitespace-only fork id can no longer disagree with
+  itself. Previously the two checks trimmed differently, so a
+  whitespace-only id could be silently misrouted into a best-effort fork
+  that returned a plain fresh session with no error -- exactly the
+  wrong-context dispatch the explicit-fork gate exists to forbid. It now
+  takes the explicit-fork-id branch and gets the same terminal
+  `session_not_found` rejection as any other unknown id.
+- **New `vcs_credential_exec` tool**: a server-side VCS credential handoff
+  that runs a credentialed command without ever handing the plaintext token
+  to the caller. It now supports two placeholders: the original
+  `{{vcs_token}}` (an already-quoted substitution) and a new
+  `{{vcs_token_inline}}`, which substitutes the same token under
+  interior-only escaping for a caller that must interpolate it inside a
+  value it already quotes itself (e.g. a provider's own
+  `Authorization: Bearer <token>` header string); a command may use either
+  or both. `member_reservation`, `provision_llm_auth` and
+  `provision_vcs_auth` all now also return a `structuredContent` half
+  alongside their prose summary; the fleet-sprint orchestrator reads
+  `structuredContent.expiresAt` and `structuredContent.{ok,outcome}`
+  directly for its provisioning and reservation control flow instead of
+  scraping the human-readable text, falling back to the legacy prose/marker
+  path only when a result carries no `structuredContent` at all.
+- **Fixed:** `provision_vcs_auth`'s deploy metadata
+  (`structuredContent.metadata` and the rendered text) is now filtered
+  through a single allowlisted-keys enforcement point instead of being
+  forwarded verbatim from a VCS provider's `deploy()` result -- a
+  defense-in-depth guard, since today's three built-in providers already
+  mask token values themselves, but an unrecognised key from a future or
+  edited provider is now dropped rather than silently published.
+- Two bugs found and filed earlier in this sprint were fixed before this
+  entry closed out: a real, reproducible port-allocation race in the
+  sandbox deploy helper (plus a follow-up that widens port re-allocation to
+  also skip candidates adjacent to a lost port, not just the lost port
+  itself), and a stderr-pattern-table census gap left behind by the
+  `git-topology.mjs` extraction.
+
+Carried forward (filed as open backlog):
+
+- **Phase 5 (observability/productization) is now underway, not
+  unstarted.** The plan-reviewer's structured per-bead findings field now
+  feeds contested-bead routing directly instead of being re-derived from
+  prose, and every role's dispatch watchdog arming decision is now explicit
+  and audited (see "What shipped" above). Still outstanding: routing the
+  VCS-credential-handoff callers onto `{{vcs_token_inline}}`, and deleting the
+  now-retired prose-scraper/credential-read helpers it replaces.
+
+Everything else this section previously tracked as open backlog -- the
+Phase 4 facade-completeness gate, the six extraction modules once still in
+`runner.js`, the sandbox-deploy port-allocation race, the stderr-pattern-
+table census gap, and two low-priority (P3) hardening items (a sync-bracket
+pause-guard re-registration edge case and a shell-command-guard
+header/implementation mismatch, alongside the already-noted `execute_prompt`
+fork-predicate fix) -- was resolved before this entry closed out; see "What
+shipped" above for each. No other gap was found walking the full commit
+range for this entry beyond what is listed above; the remaining commits in
+range are internal test-harness/dev-tooling changes (e.g. the nested-suite
+timeout-budget test governance in `test/phase1-*`/`test/phase3-*`, KB
+snapshot regeneration, and decision-record docs with no behaviour change)
+with no operator-visible effect, and are deliberately not itemised here.
+
+```
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $84.4598.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.7241 across 5 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 52 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+```
+
+## [Unreleased] -- execute_prompt: session forking
+
+Sprint goal: let `execute_prompt` branch a new, independent session from an
+existing session's context (`fork`), instead of only being able to continue
+a session in place (`resume`) -- enabling reusable-priming workflows where
+expensive shared context is built once and then forked per task without
+re-spending tokens to rebuild it each time.
+
+What shipped:
+
+- **`fork` parameter on `execute_prompt`**, mirroring `resume`'s shape
+  (`boolean | string`): `true` best-effort-forks the member's stored last
+  session (falling back to a fresh session with a logged warning if that
+  session is stale or absent); a session-id string forks exactly that
+  source session, with unknown/expired sources failing as a terminal
+  `session_not_found` and no LLM call -- no silent wrong-context fallback.
+- **`resume`/`fork` and `session_id`/`fork` mutual exclusivity**, rejected
+  as a validation error before any member resolution or LLM call, since the
+  two express contradictory intents (continue in place vs. branch away).
+- **Provider capability model**: fork support is declared per-provider via
+  an optional capability-method pair (a support check plus a flag builder),
+  the same pattern any future provider-specific capability can reuse.
+  Claude Code is fork-capable today; a `fork` request against a
+  non-fork-capable provider is rejected outright (`fork_unsupported`, no
+  LLM call) rather than silently downgraded to resume or a fresh session.
+- **Fork descriptor threaded through both POSIX and Windows command
+  builders**, so a fork-mode dispatch emits the provider's fork invocation
+  in place of the ordinary resume/session-id flags on every supported OS.
+- **Retry/self-heal safety**: every internal retry path (transient dispatch
+  failure, stale-session retry, server-overload retry, self-heal retry)
+  dispatches as an ordinary fresh/resume attempt on retry, never re-forking
+  from the same source -- re-forking on every retry would multiply, not
+  save, token spend.
+- **`apra-fleet-client` updated** in the same change to keep the client
+  wrapper's `ExecutePromptOptions` in sync with the new server-side option.
+
+Carried forward (filed as open backlog; not blocking): a coverage gap for
+the `fork_unsupported` terminal-rejection path in `execute_prompt` itself
+(existing tests exercise it only against a fork-capable provider), and a
+follow-up to actually wire `fork` into a reusable-priming workflow lane to
+realize the token-savings motivation end to end.
+
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $13.5981.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.3278 across 3 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 33 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- runner.js module decomposition: Phases T-2 landed, dispatch engine and remaining phases carried forward (sprint FAILED -- scope incomplete)
+
+Sprint goal: begin the strangler-fig decomposition of `fleet-sprint/runner.js`
+(originally ~11,700 lines) into focused modules plus a policy-driven dispatch
+engine, replacing ~13 hand-written per-role dispatch ladders with one
+`dispatchRole(ctx, roleName, opts)` engine backed by a data table. The
+originally-scoped epic estimated 5-6 sprints of work; this sprint delivered
+the branch-queue triage phase, the guard-preparation phase, the full leaf-module
+extraction phase, and the sync/beads/KB extraction phase (the largest phase),
+landing eleven new `fleet-sprint/*.mjs` modules (`vcs-auth`, `sprint-args`,
+`prompts`, `worklists`, `abort`, `branch-ensure`, `mcp-result`,
+`member-target`, `git-sync`, `coordination`, `kb`, `beads-scope`,
+`beads-transitions`) with move-only discipline, a facade-completeness test per
+extraction, and a shared `guarded-modules.mjs` list so five independent
+mechanical guards (shell-command, dolt-literal, full-db-fetch, unbracketed-push,
+inline-ladder) stay pointed at every extracted module instead of silently
+losing coverage as code moves out of `runner.js`. `runner.js` itself shrank
+from roughly 11,700 to roughly 7,800 lines. Two pause-bracket push holes (the
+Final Review findings push and the Publish-PR push) were closed by
+construction as part of the `git-sync.mjs` extraction. The dispatch-engine
+phase itself landed only its data layer (`role-policies.mjs`, with a
+structural scanner keeping every row honest against the live dispatch sites)
+and an inert readiness guard (`inline-ladder-guard.mjs`) -- no role has
+actually been migrated onto `dispatchRole` yet, and the composition-root
+phase (slicing `runSprintCycle` into `phases/*` modules) and the
+observability/productization phase are both largely carried forward, aside
+from three pieces that landed early: structured (non-prose) MCP responses for
+member reservation and LLM/VCS credential provisioning, and a new server-side
+VCS credential handoff tool that removes a plaintext-token round-trip through
+orchestrator-readable command output. A regression was caught and reopened in
+review: a consumer of the new structured provisioning responses shipped with
+a stale test double that masked the new response shape throwing at runtime
+inside a best-effort error handler. Separately, every deploy attempt this
+sprint failed at the install step; the root cause was diagnosed and traced to
+a pre-existing gap in how the installer stops a service-manager-relaunched
+server, filed as follow-up work rather than fixed in this sprint, which means
+none of the phases routed through a deploy-verified smoke test were actually
+confirmed against a running build.
+
+```
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $81.6134.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.0000 -- no integ-test-runner dispatch ran this sprint (no playbook found, or deploy never succeeded).
+Pricing source: all 48 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+```
+
+## [Unreleased] -- Dolt sync budget: fewer, cheaper beads syncs per sprint
+
+A read-only investigation into where a fleet-sprint spends its `bd dolt pull` /
+`bd dolt push` minutes found four cheap wins, all landed here. Together they
+remove essentially all of the `sync.remote` probe spawns, most of the D-pull
+spawns, and turn a multi-minute pre-launch guard into a single bulk query.
+
+- **Pre-launch scope guard: one bulk fetch instead of one subprocess per bead**
+  (apra-fleet-72o0). `POST /api/sprints` awaits the issue-scope overlap guard
+  before it answers, and that guard walked the scope tree by spawning one
+  `bd list --parent <id> --json` per discovered node, sequentially -- then
+  repeated the whole walk for every already-active sprint's roots. A ~45-bead
+  epic took minutes and timed the launch client out. `createScopeGuard` now
+  accepts a `listAllBeads` dependency (default: one bulk fetch per
+  `checkLaunch`), builds a child index once, and expands both the request's
+  roots and every ledger sprint's roots from that same in-memory index -- the
+  pattern `backlog.mjs` and `runner.js`'s `bdListScoped` already used. The old
+  per-node walk is kept as an explicit test seam.
+  - **Correctness fix in the same path:** the bulk fetch passes `--all`.
+    `bd list` hides closed issues by default, so a CLOSED intermediate parent
+    silently dropped its OPEN subtree from the overlap check -- two sprints
+    with genuinely overlapping open work could both launch. The new guard is
+    strictly more complete than the one it replaces, not just faster.
+- **The `sync.remote` probe is memoized per member** (apra-fleet-akuv).
+  `bd config get sync.remote --json` was re-spawned on every D-pull pre-gate,
+  every D-push pre-gate and every `status()` probe -- measured at roughly
+  90-160 spawns (about 0.6s each) per sprint, re-reading a value that never
+  changes mid-run. It is now cached for the process lifetime, and ONLY when
+  the answer was positively parsed: every fail-safe path (command threw,
+  failSoft error, empty or unparseable output) still reports "configured"
+  and is deliberately NOT cached, so a transient probe failure can never pin
+  the fail-safe answer. Invalidated explicitly -- no TTL -- on any
+  `bd config set` / `bd dolt remote` / `bd init` / `bd bootstrap` the
+  orchestrator issues for that member (via the runner's central `command()`
+  wrapper), on the auth self-heal firing, and on `repair()`. Every one of
+  those seams drops the remote-tip fingerprint below alongside the memo.
+  - **A settled dispatch MARKS the member rather than wiping it.** An
+    agent's own `bd` commands never pass through `command()`, so the central
+    `agent()` wrapper tells DoltSync when a dispatch settles. An earlier cut
+    made that an unconditional wipe of both memos, which emptied the
+    fingerprint before every dispatch bracket and re-spawned the probe once
+    per dispatch (the golden mock-sprint transcript went from 1 probe to
+    14) -- the primary path then paid an extra `ls-remote` and skipped
+    nothing. The hazards do not warrant it: `bd bootstrap` (the one
+    self-heal this repo's agent instructions prescribe) is non-destructive
+    and, where it creates a DB, clones it from `sync.remote` -- a surviving
+    fingerprint stays TRUE; a forced `bd init` yields an unrelated history no
+    pull can fix, and its next push diverges into the terminals that already
+    forget the tip. The one event a surviving fingerprint would get wrong --
+    an agent-side `bd config set sync.remote <other>` -- is handled: the
+    fingerprint is bound to the URL it was minted against, and a member
+    dispatched-to since its memo was last read has `sync.remote` RE-READ (one
+    `bd config get`, a plain config.yaml read) before any pull is skipped on
+    it; a changed or unreadable answer forces a real pull. A member memoized
+    as having NO remote is the one case that never reaches that check (both
+    pre-gates exit on it first), so its memo is re-read once after any
+    dispatch too -- otherwise an agent wiring a remote mid-dispatch would
+    leave every later D-push of that member reporting a benign no-remote
+    skip while its bead closes never left the clone. So the re-read is paid
+    once per skip-after-dispatch for a member with a remote (one probe per
+    process when the remote is quiet) and once per dispatch only for a member
+    without one (sandboxes; the no-remote mock sprint's golden transcript
+    shows exactly that shape).
+  - **The tip probe cannot hang on a credential prompt and disables itself
+    after two consecutive failures.** The probe runs with
+    `-c credential.interactive=never -c core.askPass=` so a member without a
+    usable credential helper fails at once instead of sitting on the 30s
+    probe timeout; and after two consecutive failed probes the member's probe
+    is switched off for the process (re-armed by the same hard seams that
+    drop the memos), so a member that cannot list the remote pays nothing
+    further and every pull is simply real, as before the feature.
+- **The transient retry ladder is time-boxed, not count-boxed.** Widening the
+  ladder to 8 retries with a 30s backoff cap fixed a real Windows `git.exe`
+  spawn outage (measured 1-3 minutes) but applied that budget to every
+  transient kind, and took the unit suite from 80s to 6m15s. The ladder is now
+  split by error class: a SPAWN OUTAGE (`fork/exec ...`, "Not enough memory
+  resources") is retried against a 3-minute WALL-CLOCK budget with the 30s cap
+  -- so the bound is the same 3 minutes whether attempts return instantly or
+  sit on the 600s step timeout -- while every other transient keeps the short
+  pre-widening ladder (5 retries, 8s cap). An explicitly passed
+  `maxTransientRetries` is honored by BOTH ladders (a hard attempt cap on the
+  spawn-outage ladder as well, with the wall-clock budget still underneath);
+  only the default changed.
+- **Remote-tip fingerprint: a D-pull is skipped only when the remote provably
+  has not moved.** The shared remote's `refs/dolt/data` is the only channel
+  through which beads state moves between machines, so "is a pull needed?" has
+  a cheap exact answer. Before a real `bd dolt pull`, one
+  `git ls-remote <sync.remote> refs/dolt/data` (one round trip, no Dolt engine
+  startup) is compared against the SHA that member last synchronized to; on a
+  match the pull is not spawned and the step reports
+  `{ skipped: true, reason: 'remote-unchanged' }`. The recorded tip is minted
+  in exactly one place: the SHA observed immediately BEFORE a successful pull
+  (a push racing in merely forces the next pull to be real). A successful
+  push FORGETS the member's tip and never records one -- the push mutex only
+  serializes this fleet's own pushes, so a post-push read of the remote can
+  observe an unrelated machine's later commit and would record a SHA this
+  clone has never seen; and for bd's git-backed remote the pushed SHA is a
+  git commit minted inside the push itself, with no stable local ref to read
+  it from. The pusher pays one real pull at its next bracket, after which the
+  skip is re-armed. No `ls-remote` is issued inside the D-push bracket at
+  all. Every uncertainty -- no recorded tip, an `ls-remote` failure or
+  timeout, unparseable output, a `sync.remote` that could not be positively
+  read or whose URL fails a strict safe-charset check -- falls through to a
+  REAL pull. There is no path in which doubt produces a skip. The probe target
+  is always resolved from `sync.remote` (via the memo above), never from git's
+  `origin`, since the two can legitimately differ on a member -- which is why
+  a scheme-less `sync.remote` (a bare Dolt remote NAME such as `origin`, or a
+  bare path) yields no probe at all: `git ls-remote origin` would silently
+  resolve against git's origin. An http(s) userinfo (`user:token@`) is
+  stripped from the URL before it becomes part of the probe command, because
+  the workflow journals every command string verbatim into the persisted,
+  dashboard-visible transcript; the stripped URL authenticates through the
+  git credential helper every provisioned member carries, and a member
+  without one gets a failed probe, i.e. a real pull. Disable per call site
+  with `remoteTipFingerprint: false`.
+
+- **The supervisor dashboard had the same `--all` gap, with a worse
+  consequence.** `dashboard.mjs`'s progress bars and `decomposedParentIds`
+  check reused `backlog.mjs`'s `bdListAllBeads()` -- the same fetcher that
+  deliberately omits `--all` for the visible Backlog board (which intentionally
+  shows open work only). Reused for progress computation, that omission meant
+  every sprint's `closed` count was silently always `0` (`bd list` excludes
+  closed issues entirely, and `computeSprintProgress()` derives `closed` by
+  filtering for `status === 'closed'`), on top of the same closed-parent-
+  hides-open-subtree hole. The dashboard's default `listAllBeads` now uses
+  `scope-overlap.mjs`'s `bdListAllBeadsWithClosed()` (`--all`) instead, with
+  `buildSprintViews()` normalizing the raw rows itself. The Backlog board's
+  own fetch (`bdListAllBeadsRaw()`/`bdListAllBeads()`) is unchanged by design
+  -- it intentionally excludes closed work from that view.
+
+This deliberately does NOT include the two larger items from the same review:
+squashing Dolt history plus a fleet-wide re-bootstrap (a destructive
+operational change needing a quiescent window and its own runbook), and moving
+the Dolt remote off the git transport onto a bucket.
+
+## [Unreleased] -- Member VCS-provider registration and dispatch-time self-heal
+
+Umbrella context: apra-fleet-5oo ("member sprint-role readiness is never
+provisioned or preflight-verified -- gaps surface reactively mid-sprint").
+
+`register_member` could fully register a dispatch-capable member
+(`llm_provider: "claude"`) while leaving its `vcsProvider` completely unset --
+registration never asked for or detected it. The gap only surfaced hours
+later, mid-sprint, as fleet-sprint's `VCSModule.resolveProvider()` throwing
+"member has no registered VCS provider" on the member's first push or PR, on a
+path whose own self-heal died on the same lookup and so could never heal it.
+
+- **`register_member` now takes `vcs_provider`** (`github` | `bitbucket` |
+  `azure-devops` | `none`), and `apra-fleet register-member` takes the matching
+  `--vcs-provider` flag. An explicit value always wins and skips all probing.
+- **Best-effort auto-detection at registration time.** With no explicit value,
+  the member's git `origin` remote is read and its host mapped to a provider
+  (`src/utils/vcs-provider-detect.ts`, covering https / ssh / scp-like URL
+  forms with anchored host matching). Modelled on the existing Windows
+  shell probe: it never blocks registration, and the result reports
+  `VCS Provider: <provider> (auto-detected from origin)`.
+- **A loud warning when detection fails.** Registering before cloning is a
+  normal flow, so registration still succeeds -- but a dispatch-capable member
+  with no resolvable provider now says so at registration time instead of
+  failing hours into an unattended sprint. `llm_provider: "none"` members and
+  an explicit `vcs_provider: "none"` are exempt.
+- **Dispatch-time self-heal for members already in that state**
+  (`provisionVcsAuthForMember`, fleet-sprint runner). When `resolveProvider`
+  throws, the provider is resolved from the git remote the function has
+  ALREADY read for its repos scope -- through the same provider registry every
+  other host decision uses, never a provider literal -- and the subsequent
+  `provision_vcs_auth` call persists it server-side as an existing side
+  effect. An unreadable or unrecognized remote still raises the original
+  error: there is nothing to detect, so nothing is guessed. Benefits both the
+  reactive self-heal and the proactive preflight, which share the call site.
+- **`BitbucketVCS` now declares `matchesHost`** (anchored to `bitbucket.org` /
+  `www.bitbucket.org` / `altssh.bitbucket.org`, character-for-character in step
+  with `vcs-provider-detect.ts`), so the host registry names it for a Bitbucket
+  remote instead of falling through to the `generic-git` catch-all. Required
+  for the fallback above to detect Bitbucket at all; behaviour-neutral for
+  `VCSModule.capabilities()`.
+- **Credential provisioning now resolves hosts through an ANCHORED matcher**
+  (security). `GitHubVCS.matchesHost()` is deliberately a substring test -- a
+  GitHub Enterprise Server install has no fixed domain, and that matcher
+  answers `capabilities()`'s "could a PR be opened here?", where a wrong yes
+  costs only a failed PR attempt. Auto-PROVISIONING is a different risk class:
+  it mints a real push credential, and a substring test would hand it to
+  `mygithubmirror.attacker.io`. GitHub now also declares
+  `matchesHostForAuth()` (`/^(?:www\.|ssh\.)?github\.com$/i`), and the
+  dispatch-time fallback resolves through a new
+  `resolveVcsAuthProviderForHost()` that asks that matcher, considers only
+  registered auth backends, and returns `null` -- never the `generic-git`
+  catch-all -- for an unclaimed host. GitHub Enterprise is therefore not
+  auto-provisioned on either layer; register those members with an explicit
+  `vcs_provider`.
+- **The dispatch-time fallback's catch is narrow.** `resolveProvider()` also
+  throws for a `member_detail` RPC failure, an unresolvable member name, and a
+  malformed registry response -- none of which a git remote can heal. It now
+  stamps `code: VCS_NO_REGISTERED_PROVIDER` on the one self-healable failure,
+  and the fallback triggers on that code alone; every other error propagates
+  unchanged instead of being papered over with a provider guess.
+- **`update_member` now takes `vcs_provider`** too -- an explicit operator
+  override (never auto-detected) to correct a wrong auto-detect or set the
+  provider directly without provisioning credentials. `apra-fleet-client`'s
+  `UpdateMemberOptions` and both `docs/mcp-tools.md` /
+  `packages/apra-fleet-client/docs/api-reference.md` are updated to match.
+- **Fixed the "register this member again" remedy text.** Re-registering a
+  member's folder is rejected as a duplicate, so it was never an actual fix
+  for an undetermined `vcs_provider`. `register_member`'s warning (and the
+  matching `docs/mcp-tools.md` text) now points at `provision_vcs_auth`
+  (which already sets `vcsProvider` as a side effect of provisioning
+  credentials) and the new `update_member --vcs-provider` override.
+- **Clarified `remoteUrlOverride` provenance in fleet-sprint's runner.js.**
+  Several logs/comments claimed a detected provider came from "the member's
+  own git remote" even when `remoteUrlOverride` was supplied -- which can
+  carry a DIFFERENT member's origin (e.g. provisioning `orchestratorMember`
+  for a repo it has no checkout of). Reworded to state the URL's real
+  provenance without changing behavior.
+
+## [Unreleased] -- Azure DevOps VCS auth: credential assembly, PR publish path, and regression-sandbox hardening (sprint FAILED)
+
+Sprint goal: make `provision_vcs_auth` and the fleet-sprint VCS layer support
+Azure DevOps end-to-end -- guided PAT creation and storage, provisioning a
+user's existing PAT to local and remote members, clean actionable surfacing
+of Azure DevOps auth failure modes, and doing all of it through the existing
+provider-abstraction rather than ad hoc conditionals -- alongside hardening
+the regression-test-playbook's sandbox lifecycle so it cannot collide with a
+real, concurrently-running supervisor on the same machine.
+
+**Verdict: FAIL.** Full-suite tests pass at branch head and the code quality
+on the named scope is high, but: both scope issues remain open (Azure DevOps
+VCS auth, P0; regression-sandbox hardening, P1); Deploy halted at its
+documented active-sprints precondition in every attempted cycle, so nothing
+in this sprint was ever verified against an installed build and the
+integration-test lane never ran; and several verify-routed items are still
+open and unverified end-to-end. Treat everything below as landed-but-not-
+yet-proven-stable, not as a finished, user-facing integration.
+
+What shipped:
+
+- **Azure DevOps host/URL recognition and repo-reference parsing**, dispatched
+  from shared VCSModule code rather than hardcoded into the runner.
+- **Provider-owned credential assembly**: `buildCredentials`/
+  `missingCredential`/`testConnectivity` for Azure DevOps accept a PAT via
+  either of two field names, validate an optional expiry at assembly time
+  (rejecting an unparseable value instead of silently degrading), prefer the
+  exact URL the credential was scoped to when testing connectivity, and test
+  connectivity with an authenticated `git ls-remote` against a validated,
+  concrete repo URL instead of an unauthenticated call to the org root.
+- **A `setTimeout`-overflow guard on credential auto-cleanup**: a long-lived
+  Azure DevOps PAT's expiry can exceed what a 32-bit signed millisecond delay
+  can express; scheduling a raw timer for it would have silently fired
+  almost immediately and auto-revoked the credential just deployed. The
+  cleanup scheduler now skips scheduling entirely beyond that ceiling and
+  relies on day-scale expiry warnings and reactive failure classification
+  instead.
+- **Azure DevOps auth-failure classification**: TF-numbered error codes and
+  REST status codes are mapped to the same provider-neutral failure taxonomy
+  every other provider uses, distinguishing an expired/revoked PAT
+  (re-minting fixes it) from a missing-scope PAT (widening scopes fixes it)
+  from an ambiguous repo-not-found-or-no-access response (neither remedy
+  necessarily fixes it) -- and prints PAT-specific remedy text acknowledging
+  that, unlike a GitHub App token, an Azure DevOps PAT cannot be re-minted by
+  the fleet itself.
+- **Azure DevOps pull-request and comment REST builders**, with the
+  provider owning its own response-field mapping (Azure DevOps has no
+  web-URL field and uses `pullRequestId`, not GitHub's `number`/`html_url`)
+  and its own success/already-exists interpretation contract.
+- **The runner's publish path now consumes that provider-owned PR response
+  mapping** end to end, and mock-sprint gained hermetic coverage exercising
+  the publish path against canned Azure DevOps responses, plus an opt-in,
+  env-gated real end-to-end harness (provision, verify, publish) against a
+  live Azure DevOps org.
+- **Regression-test-playbook sandbox hardening**: a busy/stale/owner-release
+  sandbox lockfile guards the smoke-test sandbox against concurrent runs;
+  Setup now guards the toy dev server's port and a scripted, fail-loud
+  port-verification gate replaces a silent check; dolt-orphan-sweep kills
+  are scoped to the owning supervisor instance instead of a machine-wide
+  heuristic; and `start` now refuses to reuse an already-running server on a
+  version mismatch instead of silently continuing against a stale binary.
+- **Documentation**: `docs/design-azure-devops-vcs-auth.md` captures the
+  credential-assembly seam, classification rules, PAT-lifetime handling, and
+  a harness-vs-production quoting distinction worth knowing before assuming
+  an Azure DevOps test failure is a runtime bug;
+  `docs/design-regression-sandbox-lifecycle.md` (new) captures the sandbox's
+  cross-instance isolation design and the MSYS-vs-native pid mismatch
+  invariant future contributors must respect when adding any Windows
+  liveness/lock check.
+
+Since the previous update to this entry, further cycles landed: a deploy
+active-sprints gate that distinguishes a sprint's own live reservation from
+a foreign one (closing the recurring deploy-blocked failure mode below, once
+the dispatching process itself is relaunched from a build containing the
+fix -- see `docs/design-regression-sandbox-lifecycle.md`); the mock-sprint
+unmocked-network-command guard now matches curl/wget by command basename, so
+a path-prefixed invocation no longer slips past it; the Azure DevOps
+`testConnectivity` skipped-check result now carries a machine-detectable
+`skipped: true` flag instead of being indistinguishable from a verified
+pass; and slow-lane log-persistence test hardening. Verdict is still FAIL.
+
+Carried forward (filed as open issues, not blocking further sprints from
+starting, but blocking these epics' own completion):
+
+- Deploy still has not completed against an installed build this sprint.
+  The active-sprints gate itself now correctly distinguishes self from
+  foreign reservations, but every attempted cycle was dispatched from a
+  process that predated that fix landing in the tree, so the gate kept
+  blocking as if no self-identity check existed at all. Nothing landed in
+  this sprint has been verified against an installed build, and the
+  integration-test lane never ran.
+- Six verify-routed items are open and unverified end-to-end: the
+  `canOpenPullRequest` capability-table pin (fixed in the diff, unverified
+  post-install), the Azure DevOps create-pull-request builder, server-reuse
+  version-mismatch handling, the sandbox lockfile, the port-3001 Setup
+  guard, and the opt-in real Azure DevOps end-to-end lane.
+- The sandbox lockfile's liveness check is not safely closable as-is: on
+  Git Bash on Windows -- the platform this sprint runs on -- a pid captured
+  from the shell's `$$` is an MSYS pid, but the liveness check uses a native
+  `process.kill(pid, 0)`, so a live holder can read as stale or an unrelated
+  native process can read as busy.
+- `.claude/settings.json` now grants a blanket `Edit`/`Write` permission to
+  every agent dispatch; this widening is not justified by any scope item
+  here and should be reviewed.
+- `dolt-orphan-sweep`'s owner-scope filter is inert when the sweep's data
+  directory falls back to a relative path -- a known, not-yet-test-pinned
+  gap.
+- The build-lock preflight step run ahead of `install --force` kills every
+  non-self, non-ancestor holder of this checkout's build artifacts with no
+  built-in exclusion for a live foreign sprint's own child process --
+  deploy operators currently have to hand-verify this after the fact.
+- Regression-pass carryover from this sprint's full-suite run (a resumed,
+  not freshly re-run, real-bd functional pass; a slow-lane failure tied to
+  a pre-existing watchdog/recording-drift issue; and known Part-2
+  smoke-test credential-provisioning blockers) is tracked as standalone,
+  parent-less backlog and is unrelated to the Azure DevOps/sandbox scope
+  itself.
+### Cost analysis
+
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $17.1504.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.0000 -- no integ-test-runner dispatch ran this sprint (no playbook found, or deploy never succeeded).
+Pricing source: all 58 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
 ## [Unreleased] -- Supervisor dashboard: live-refresh parity with the per-run viewer
 
 Sprint goal: bring the multi-sprint supervisor's own dashboard up to the same
@@ -138,6 +1379,179 @@ Tracked spend (priced dispatches only): $8.4210.
 Remaining budget: unknown/unbounded.
 Integ-test-runner spend: $0.1315 across 1 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
 Pricing source: all 18 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+
+## [Unreleased] -- Windows shell selection: finish wiring fleet-sprint through the registered shell
+
+Sprint goal: close out the remaining scope of the Windows shell-selection
+epic -- wire the fleet-sprint-side command builders into their real call
+sites (previously present as source but unused), mirror the registered
+`shell` field into the MCP client's type definitions, align the
+Windows-Git-Bash candidate list between probe and command builder, and fix
+an unrelated, independently-discovered native-addon lock-detection gap in
+the pre-build lock-clearing script. Final verdict is a PASS: all in-scope
+work items closed, with the two remaining follow-ups noted below carried
+forward as their own tracked items rather than blocking this sprint.
+
+What shipped:
+
+- **fleet-sprint dolt-settle now routes through the registered shell**:
+  installing, probing, killing, and spawning the pinned local dolt server,
+  plus the SQL/node-eval command strings sent around it, are built via the
+  shell-aware command-builder classes instead of a fixed PowerShell
+  assumption. A dedicated shell-aware SQL-escaping primitive and a
+  wrap-PowerShell primitive for gitbash members were added to the
+  fleet-sprint command-builder set to support this. Any command body that
+  is embedded in a WMI/`Win32_Process` script (used for the pinned-dolt
+  install/kill/spawn lifecycle) is now resolved in PowerShell dialect
+  specifically, separately from the member's own shell-dialect path, since
+  such script bodies are always interpreted by PowerShell regardless of
+  the target member's registered shell -- a distinction that was not
+  previously made and would otherwise silently break a gitbash member.
+- **Runner threads the registered shell everywhere it settles state**: the
+  remaining call sites that build a settle callback now resolve and pass
+  the member's registered shell, closing the last gap where fleet-sprint
+  fell back to a fixed PowerShell assumption regardless of what shell a
+  Windows member actually runs.
+- **MCP client typedefs mirror the server schema**: the client wrapper's
+  register/update-member option typedefs and its member-detail result
+  typedef now declare the `shell` field and the curated model-tier enums,
+  matching the real server-side zod schemas -- closing a docs/typedef gap
+  where the client already forwarded the field correctly at runtime but
+  did not declare it. A parity test now reads the real zod schemas on both
+  sides and asserts they agree, rather than relying on the two staying in
+  sync by convention.
+- **Git-bash candidate list unified**: the shell probe's remote discovery
+  script and the local command-builder's resolver now consume one shared
+  candidate-list literal (including the shared user-scope install-path
+  suffix), with the parity test-asserted. The local resolver no longer
+  falls back to a bare, PATH-resolved `bash.exe` when no known-good
+  candidate checks out -- it now throws, rather than silently
+  reintroducing the WSL/System32 Git-Bash-impersonation ambiguity the
+  probe exists to close.
+- **`isPosixShell` consolidated**: the several previously-deliberate
+  private copies of the POSIX-vs-PowerShell branch predicate are now
+  routed through one exported, overloaded helper (plus a convenience
+  wrapper that reads both fields off an agent), with semantics unchanged.
+- **Pre-build lock-clearing script hardened** (independently discovered,
+  not part of the shell-selection epic's original scope): the script now
+  also detects processes that hold a native build addon open as a mapped
+  module rather than only processes whose own image path or command line
+  lives inside the checkout -- closing a real gap where a native addon
+  loaded by an unrelated host process (a system interpreter, an editor
+  language server, a leftover test worker) was invisible to the previous
+  matcher. It now re-probes empirically before reporting failure, names
+  the blocking process when it cannot clear a lock instead of reporting a
+  false success, and supports a dry-run mode.
+- **Docs**: see
+  [docs/windows-shell-selection.md](docs/windows-shell-selection.md) and
+  [docs/cross-shell-command-construction.md](docs/cross-shell-command-construction.md),
+  both updated this sprint to describe the now-completed fleet-sprint
+  wiring, the consolidated `isPosixShell` helper, and the PowerShell
+  error-guard requirement for any script-emitting wrapper -- including
+  ones serving gitbash members.
+
+Carried forward (not closed this sprint):
+
+- Adding the PowerShell error-guard envelope
+  (`$ErrorActionPreference = 'Stop'` + try/catch + explicit exit code) to
+  the gitbash-specific wrap-PowerShell primitive, which currently emits an
+  unguarded `-EncodedCommand` invocation unlike its sibling wrappers
+  elsewhere in the codebase. Each current call site is independently
+  protected by its own result-gating, so this is not believed to be
+  live-exploitable today, but the gap should be closed rather than relied
+  upon.
+- Test coverage for the pre-build lock-clearing script rewrite, which
+  shipped without its own test suite.
+- A same-sprint regression pass (informational, does not gate this
+  sprint's verdict) reconfirmed several pre-existing, parent-less
+  carry-over issues (a long-running integration test, a KB
+  remote-scope test, a publish-push-failure test, and the
+  test-suite-file-duration budget) and surfaced one new, low-confidence
+  candidate in the same family as a known bd-init-template-collision
+  class of intermittent failure; a known sandbox-smoke-test
+  credential-provisioning environment block (unrelated to this sprint's
+  changes) was also reconfirmed. None of this blocks the sprint verdict.
+
+#### Sprint cost analysis
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $12.7413.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.3455 across 2 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 22 priced dispatch(es) used real per-member rates (get_member_model_pricing).
+Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
+
+## [Unreleased] -- Windows shell selection: probe and register the real shell, not just the OS
+
+Sprint goal: stop assuming every Windows member runs PowerShell. Add a
+registered `shell` field (`gitbash | pwsh7 | powershell5`) alongside the
+existing `os` field, probe for it at registration time, and route
+Windows-bound command construction through the registered shell instead of
+a fixed PowerShell assumption. Final verdict is a FAIL: the probe/register
+path and the core command-construction routing landed and are verified
+real and passing, but the epic as a whole is materially incomplete against
+its own acceptance criteria (see "Carried forward" below).
+
+What shipped:
+
+- **Shell probe and registration**: registration now probes, in order,
+  Git-for-Windows Bash, PowerShell 7, then PowerShell 5.1, trusting a
+  candidate only when a real smoke command returns both exit code 0 and an
+  expected stdout marker -- never on path/presence alone. A PATH-resolved
+  `bash.exe` is rejected as a Git-for-Windows Bash candidate unless it is
+  both outside known WSL/System32/WindowsApps launcher locations AND its
+  own `uname` output confirms a real MINGW/MSYS environment, closing the
+  WSL-launcher-impersonation gap. If every probe fails, registration still
+  succeeds and degrades to `powershell5` with a surfaced warning rather than
+  failing outright.
+- **Shell-aware command construction (core)**: a new `WindowsGitBashCommands`
+  implementation (extends the POSIX command builder, overriding only the
+  Windows-native surface) is now selected for any member registered with
+  `shell: 'gitbash'`. Command-construction call sites across member-home
+  resolution, provider install commands, workspace-trust seeding, the
+  local-execution strategy's process-kill and clean-env paths, credential
+  escaping, and prompt-transfer/durable-mirror/orphan-recovery now branch on
+  the registered shell (`isPosixShell(os, shell)`) rather than on `os`
+  alone.
+- **Docs**: see
+  [docs/windows-shell-selection.md](docs/windows-shell-selection.md) for the
+  probe design, the shell-vs-os distinction, the git-bash candidate-list
+  invariant, and the design decision to keep the core and fleet-sprint
+  implementations of this pattern independent rather than sharing a
+  package.
+
+Carried forward (epic left open; none of the following were closed this
+sprint):
+
+- Mirroring the new `shell` field into the MCP client wrapper's type
+  definitions and API-reference documentation (the client already forwards
+  the field correctly at runtime, so this is a docs/typedef gap, not a
+  functional break).
+- Wiring the fleet-sprint-side shell-command modules into their intended
+  call site (the runner's encoded-PowerShell-command wrapper) -- the module
+  set exists as source but nothing outside itself imports it yet, so it has
+  no effect on fleet-sprint's actual behavior today.
+- Aligning the Windows-Git-Bash command builder's candidate-path list with
+  the probe's candidate list, so a user-scope (non-admin) Git for Windows
+  install resolves consistently between probing and command construction
+  instead of falling back to an unqualified, PATH-resolved `bash.exe`.
+- Closing out the remaining Windows-equals-PowerShell survey sites (a
+  shell-aware-string test-assertion gap remains against otherwise-verified
+  production code).
+- Consolidating the several current copies of the POSIX-shell-branch
+  predicate behind one shared helper (currently deliberate, intentional
+  duplication, not a defect).
+- A deploy step that did not complete: `npm ci` failed reproducibly on
+  attempting to unlink a native build addon file, before the build/binary
+  and install steps could run; a working-tree hygiene follow-up (a few
+  scratch files at repo root not yet covered by ignore rules); and a
+  regression pass carry-over unrelated to this sprint's own changes.
+
+#### Sprint cost analysis
+Budget ceiling: not set (no --budget flag) -- unlimited for this run.
+Tracked spend (priced dispatches only): $41.1657.
+Remaining budget: unknown/unbounded.
+Integ-test-runner spend: $0.2004 across 3 dispatch(es) this sprint (a subset of the tracked spend above, broken out of overhead/doer/reviewer).
+Pricing source: all 55 priced dispatch(es) used real per-member rates (get_member_model_pricing).
 Note: dispatches using an unpriced model id are not reflected above (see N10, feedback-reassessment.md) -- this figure is a lower bound on actual spend, not a complete total, and is reported honestly rather than fabricated.
 
 ## [Unreleased] -- Windows/PowerShell shell portability and schema-repair retry correctness

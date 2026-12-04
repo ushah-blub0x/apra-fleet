@@ -1,9 +1,11 @@
-import type { ProviderAdapter, PromptOptions, ParsedResponse, RegisterMcpEndpointOptions, RegisterMcpEndpointResult, WorkspaceTrustExecFn, EnsureWorkspaceTrustedResult, SessionIdStrategy, TargetOS } from './provider.js';
-import { joinForOS, resolveHomeDir } from './provider.js';
+import type { ProviderAdapter, PromptOptions, ParsedResponse, UsageLimitSignal, RegisterMcpEndpointOptions, RegisterMcpEndpointResult, WorkspaceTrustExecFn, EnsureWorkspaceTrustedResult, SessionIdStrategy, ExecTimeoutSource, TargetOS } from './provider.js';
+import { joinForOS, resolveHomeDir, defaultUsageLimitSignal } from './provider.js';
 import type { LlmProvider, SSHExecResult } from '../types.js';
 import type { PromptErrorCategory } from '../utils/prompt-errors.js';
 import { classifyPromptError } from '../utils/prompt-errors.js';
 import { escapeDoubleQuoted } from '../os/os-commands.js';
+import type { MemberShell } from '../os/os-commands.js';
+import { wrapPowerShellEncoded } from '../os/windows.js';
 import { stripAnsi } from '../utils/ansi.js';
 import { logWarn } from '../utils/log-helpers.js';
 import { getModelOverride } from '../services/user-config.js';
@@ -38,8 +40,16 @@ export class AgyProvider implements ProviderAdapter {
     return 'agy --version 2>&1';
   }
 
-  installCommand(os: 'linux' | 'macos' | 'windows'): string {
+  installCommand(os: 'linux' | 'macos' | 'windows', shell?: MemberShell): string {
     if (os === 'windows') {
+      // A gitbash member's command strings run in bash directly
+      // (apra-fleet-7dir.2.4/2.7) -- route through the same base64
+      // -EncodedCommand envelope every other Windows-targeting PowerShell
+      // invocation in this codebase uses, instead of the raw `powershell
+      // -Command "..."` form.
+      if (shell === 'gitbash') {
+        return wrapPowerShellEncoded('irm https://antigravity.google/cli/install.ps1 | iex');
+      }
       return 'powershell -Command "irm https://antigravity.google/cli/install.ps1 | iex"';
     }
     return 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
@@ -252,6 +262,12 @@ export class AgyProvider implements ProviderAdapter {
     };
   }
 
+  // apra-fleet-hzeb.1: AGY has no distinct usage-limit event surface, so key off
+  // the raw output using the shared quota detector (guessed resume window).
+  detectUsageLimit(result: SSHExecResult, parsed: ParsedResponse): UsageLimitSignal | null {
+    return defaultUsageLimitSignal(result.stderr || result.stdout || parsed.result);
+  }
+
   supportsResume(): boolean {
     return true;
   }
@@ -262,6 +278,15 @@ export class AgyProvider implements ProviderAdapter {
 
   sessionIdStrategy(): SessionIdStrategy {
     return { type: 'provider-minted' };
+  }
+
+  // apra-fleet-25yl.2.1: like Claude, an AGY dispatch is batch/CONOUT$-only --
+  // the exec channel carries no mid-turn signal, so a `timeout_s`-sized
+  // rolling deadline there is a false kill. AGY's working mechanism is the
+  // StallDetector watching its brain/transcript directory (resolveSessionLogDir
+  // below returns a real path), which still gets `timeout_s` as thresholdMs.
+  execTimeoutSource(): ExecTimeoutSource {
+    return 'total_ceiling';
   }
 
   resolveSessionLogPath(sessionId: string, _workFolder: string, homeDir?: string | null, targetOs?: TargetOS): string {
@@ -417,7 +442,7 @@ export class AgyProvider implements ProviderAdapter {
     };
   }
 
-  async ensureWorkspaceTrusted(_workFolder: string, _execCommand: WorkspaceTrustExecFn, _agentOs?: 'linux' | 'macos' | 'windows'): Promise<EnsureWorkspaceTrustedResult> {
+  async ensureWorkspaceTrusted(_workFolder: string, _execCommand: WorkspaceTrustExecFn, _agentOs?: 'linux' | 'macos' | 'windows', _shell?: MemberShell): Promise<EnsureWorkspaceTrustedResult> {
     // apra-fleet-eft.40 provider trust matrix: AGY has NO per-project trust concept -- its
     // config is machine-global (live-verified, docs/member-onboarding-journey.md section
     // 3a). No-op.

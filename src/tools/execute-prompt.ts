@@ -7,7 +7,7 @@ import { knownRepoRemoteUrl } from '../services/member-remote-url.js';
 import { getStrategy } from '../services/strategy.js';
 import { getOsCommands } from '../os/index.js';
 import { getProvider } from '../providers/index.js';
-import { getAgentOS, touchAgent, getStoredPid } from '../utils/agent-helpers.js';
+import { getAgentOS, getAgentShell, touchAgent, getStoredPid, isPosixShellMember } from '../utils/agent-helpers.js';
 import { updateAgent } from '../services/registry.js';
 import { memberIdentifier, resolveMember } from '../utils/resolve-member.js';
 import { isRetryable, authErrorAdvice, workspaceNotTrustedAdvice, type PromptErrorCategory } from '../utils/prompt-errors.js';
@@ -23,6 +23,7 @@ import { resolveTilde } from './execute-command.js';
 import { clearStoredPid } from '../utils/agent-helpers.js';
 import { tryKillPid, isPidAlive } from '../utils/pid-helpers.js';
 import { recoverOrphanedDispatch, isRemoteProcessAlive } from '../services/orphan-recovery.js';
+import { hasSecretToken } from '../services/secret-token.js';
 import { seedWorkspaceTrust } from '../utils/workspace-trust.js';
 import { durableOutputPath } from '../os/linux.js';
 import { LogScope, logLine, logWarn, maskSecrets, truncateForLog } from '../utils/log-helpers.js';
@@ -38,13 +39,13 @@ import { registerPending } from '../services/pending-responses.js';
 import type { Agent, SSHExecResult } from '../types.js';
 import type { AgentStrategy } from '../services/strategy.js';
 import type { ProviderAdapter } from '../providers/index.js';
-import type { ParsedResponse } from '../providers/provider.js';
+import type { ParsedResponse, UsageLimitSignal } from '../providers/provider.js';
 import { isMaxTurnsResponse } from '../providers/provider.js';
 import { preflightCheck } from '../services/preflight-check.js';
 
 export interface ExecutePromptStructured {
   isError?: boolean;
-  reason?: 'busy' | 'reserved' | 'dispatch_failed' | 'nonzero_exit' | 'max_turns_exhausted' | 'empty_response' | 'orphan_recovery_timeout' | 'workspace_not_trusted' | 'auth' | 'server' | 'overloaded' | 'insufficient_context_headroom' | 'budget_exhausted' | 'session_not_found' | 'stalled' | 'preflight_offline' | 'preflight_auth_missing' | 'preflight_auth_expired';
+  reason?: 'busy' | 'reserved' | 'dispatch_failed' | 'nonzero_exit' | 'max_turns_exhausted' | 'empty_response' | 'orphan_recovery_timeout' | 'workspace_not_trusted' | 'auth' | 'server' | 'overloaded' | 'insufficient_context_headroom' | 'budget_exhausted' | 'session_not_found' | 'fork_unsupported' | 'stalled' | 'preflight_offline' | 'preflight_auth_missing' | 'preflight_auth_expired' | 'usage_limit';
   // The LLM's actual reply text on success. Callers that dispatch execute_prompt
   // via an MCP client only ever see structuredContent (the content array is
   // dropped when structuredContent is also present) -- this field exists so the
@@ -64,6 +65,10 @@ export interface ExecutePromptStructured {
    *  'provider' (from a provider-native getUsage()) vs 'estimated' (fleet-side
    *  token-count fallback). */
   budgetUsage?: BudgetUsageBlock;
+  /** Present on a 'usage_limit' rejection (apra-fleet-hzeb.2) -- the provider's
+   *  detectUsageLimit() signal verbatim, so a caller (notably fleet-sprint) can
+   *  read resumeAt/resumeAtSource/message without re-parsing the failure text. */
+  usageLimit?: UsageLimitSignal;
   [key: string]: unknown;
 }
 
@@ -83,7 +88,18 @@ export const executePromptSchema = z.object({
     'A session-id STRING = EXPLICIT resume of exactly that session, preferred over the member\'s stored session -- the caller asserts this prompt depends on that session\'s prior context, so an unknown/expired id is a TERMINAL error ' +
     '(structured {isError, reason: "session_not_found"}, NO LLM call, and NO fresh-session fallback) rather than a silent wrong-context dispatch.'
   ),
-  timeout_s: z.number().default(300).describe('Inactivity timeout in seconds -- the command is killed after this many seconds without any stdout/stderr output (default: 300s / 5 minutes)'),
+  fork: z.union([z.boolean(), z.string()]).optional().describe(
+    'Branch a NEW session from an existing one instead of continuing it in place. ' +
+    'Mirrors resume\'s shape, but BRANCHES rather than continues: it mints a distinct new ' +
+    'session id seeded from the source session\'s context, leaving the source session itself ' +
+    'untouched. true = fork from the member\'s stored last session. A session-id STRING = fork ' +
+    'from exactly that session. Mutually exclusive with resume (any non-default value, i.e. ' +
+    'false or a session-id string) and with session_id (a resume shorthand) -- specifying fork ' +
+    'together with either is rejected as a validation error before any member resolution or LLM ' +
+    'call. NOTE: this field only covers the schema + the mutual-exclusivity guard; actual fork ' +
+    'MODE RESOLUTION (minting/wiring the forked session) is implemented separately.'
+  ),
+  timeout_s: z.number().default(300).describe('Inactivity timeout in seconds -- always drives the stall detector\'s per-dispatch baseline threshold, measured against the member\'s own session transcript activity (default: 300s / 5 minutes). Omitting it yields a 300s baseline, a deliberate change from the previously silent 150s stall-detector default. Per-provider, it ALSO arms the exec-level rolling timer against this dispatch\'s stdout/stderr channel for Codex and Copilot, which have no pollable transcript; Claude and AGY take that exec-channel ceiling from max_total_s instead; and OpenCode keeps BOTH signals armed at once (this exec-channel timer plus coarse log-directory-mtime polling, combined with OR semantics -- either advancing counts as not-stalled), since its transcript signal is directory-level only, not a per-turn file (see ProviderAdapter.execTimeoutSource()).'),
   max_total_s: z.number().optional().describe('Hard ceiling in seconds -- the command is killed after this total elapsed time regardless of activity. If omitted, there is no total time limit.'),
   max_turns: z.number().min(1).max(500).optional().describe('Max turns for claude -p (default: 50)'),
   model: z.string().optional().describe('Model tier ("cheap", "standard", "premium") or a specific model ID for power users. Prefer tier names -- the server resolves them to the correct model per provider. If omitted, defaults to the standard tier. Applies to both new and resumed sessions.'),
@@ -151,6 +167,17 @@ ${output}`;
 ${output}`;
 }
 
+// apra-fleet-25yl.2.1: the exec-level rolling deadline used for a provider
+// whose ExecTimeoutSource is 'total_ceiling' when the caller supplied NO
+// max_total_s -- i.e. there is no ceiling to mirror. 24h: large enough that it
+// can never bind before any realistic dispatch or client-side deadline, and
+// small enough to stay inside the int32 range setTimeout accepts (Infinity or
+// MAX_SAFE_INTEGER overflow to "fire immediately", which would invert the
+// decoupling into an instant kill). The alternative -- falling back to
+// timeout_s -- is deliberately NOT taken: that is the exact coupling this
+// removes, and for these providers timeout_s belongs to the StallDetector.
+const EXEC_TIMER_NEVER_BINDS_MS = 86_400_000;
+
 const SERVER_RETRY_DELAY_MS = 5000;
 
 // A prompt written whole into a single remote exec command line can exceed
@@ -181,12 +208,21 @@ async function writePromptFile(agent: Agent, strategy: AgentStrategy, promptFile
     fs.writeFileSync(promptFilePath, content, 'utf-8');
     return;
   }
-  const agentOs = getAgentOS(agent);
   const promptFileName = path.basename(promptFilePath);
   const remoteDir = path.dirname(promptFilePath);
   const chunks = chunkContent(content);
 
-  if (agentOs === 'windows') {
+  // apra-fleet-7dir.5.4: the PowerShell branch below is shell-INDEPENDENT as a
+  // string (a single base64 `powershell -EncodedCommand` invocation, safe to
+  // run from bash too), so a gitbash member would survive it. It is routed to
+  // the POSIX branch anyway, so that one member class speaks exactly one shell
+  // end to end: the sibling deletePromptFile's PowerShell branch cannot clean
+  // up the durable stdout mirror (a POSIX /tmp path only bash resolves), and
+  // splitting write/delete across two shells for one member would be the
+  // harder invariant to keep true. The `cd "<folder>"` this branch emits is
+  // the same POSIX form LinuxCommands.buildAgentPromptCommand already uses for
+  // every gitbash dispatch, so it adds no new path-quoting exposure.
+  if (!isPosixShellMember(agent)) {
     const escapedFolder = escapeWindowsArg(remoteDir);
     for (let i = 0; i < chunks.length; i++) {
       const setup = i === 0 ? `New-Item -Path '${escapedFolder}' -ItemType Directory -Force | Out-Null; ` : '';
@@ -216,11 +252,14 @@ async function deletePromptFile(agent: Agent, strategy: AgentStrategy, promptFil
     }
     return;
   }
-  const agentOs = getAgentOS(agent);
   const promptFileName = path.basename(promptFilePath);
   const remoteDir = path.dirname(promptFilePath);
 
-  if (agentOs === 'windows') {
+  // apra-fleet-7dir.5.4: gitbash members take the POSIX branch, matching
+  // writePromptFile above -- and only that branch deletes `extraPaths` (the
+  // durable stdout mirror), which lives at a POSIX /tmp path PowerShell would
+  // resolve to a different directory entirely.
+  if (!isPosixShellMember(agent)) {
     const escapedFolder = escapeWindowsArg(remoteDir);
     const psScript = `Set-Location "${escapedFolder}"; Remove-Item "${promptFileName}" -Force -ErrorAction SilentlyContinue`;
     const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
@@ -251,8 +290,6 @@ export function resolveModelForTier(agent: Agent, tier: string, provider: Provid
  * shared with member_detail (the fleet-sprint engine's only source for it).
  */
 export { knownRepoRemoteUrl };
-
-const SECURE_TOKEN_RE = /\{\{secure\.[a-zA-Z0-9_-]{1,64}\}\}/;
 
 /**
  * The sprint id this server process dispatches on behalf of, or undefined when
@@ -365,7 +402,7 @@ async function findDeadLockPid(agent: Agent, workspaceId: string): Promise<numbe
   if (subprocessPid !== undefined) {
     const alive = agent.agentType === 'local'
       ? isPidAlive(subprocessPid)
-      : await isRemoteProcessAlive(getStrategy(agent), subprocessPid, getAgentOS(agent));
+      : await isRemoteProcessAlive(getStrategy(agent), subprocessPid, getAgentOS(agent), getAgentShell(agent));
     if (!alive) return subprocessPid;
   }
 
@@ -494,8 +531,45 @@ async function executePromptInteractive(
 }
 
 export async function executePrompt(input: ExecutePromptInput, extra?: any): Promise<string | ExecutePromptResult> {
-  if (SECURE_TOKEN_RE.test(input.prompt)) {
-    return 'error: execute_prompt prompt contains {{secure.NAME}} token. Secrets must never be passed to LLM prompts. Use execute_command with {{secure.NAME}} instead.';
+  if (hasSecretToken(input.prompt)) {
+    return 'error: execute_prompt prompt contains {{secret.NAME}} token. Secrets must never be passed to LLM prompts. Use execute_command with {{secret.NAME}} instead.';
+  }
+
+  // apra-fleet-3swo.42: normalise `fork` ONCE, here, before any predicate is
+  // derived from it. Previously `forkRequested` (below) checked
+  // input.fork.length > 0 (untrimmed) while `explicitForkId` (further down)
+  // checked input.fork.trim().length > 0 -- for a whitespace-only fork id the
+  // two disagreed (forkRequested true, explicitForkId undefined), which
+  // silently routed a caller's explicit-but-invalid fork id into the
+  // fork===true best-effort path and could hand back a plain FRESH session
+  // with no error. Both forkRequested and explicitForkId are now derived from
+  // this single normalised value, so an all-whitespace or empty string can
+  // never disagree with itself. Trimming a boolean/undefined value is a
+  // no-op -- the ternary passes it through unchanged.
+  const forkArg = typeof input.fork === 'string' ? input.fork.trim() : input.fork;
+  // fork/resume mutual-exclusivity guard (apra-fleet-lmtg.4): fork branches a
+  // NEW session from an existing one, resume continues IN PLACE -- the two
+  // are semantically incompatible, so a call requesting both is rejected here,
+  // before any member resolution or LLM invocation, rather than silently
+  // preferring one. session_id is documented as pure resume shorthand, so its
+  // mere presence also conflicts with fork even when the `resume` field
+  // itself still holds its default. "Non-default resume" means any value
+  // other than the schema default `true` (i.e. `false`, or an explicit
+  // session-id string) -- default-true resume is left alone since fork mode
+  // resolution (next task) supersedes it.
+  // Deliberately NOT `forkArg.length > 0`: any STRING value of fork (including
+  // '' and whitespace-only, once trimmed to '') is a fork REQUEST -- just one
+  // whose explicit id turns out to be invalid (see explicitForkId below),
+  // rejected with a terminal session_not_found rather than silently treated
+  // as "no fork requested at all".
+  const forkRequested = forkArg === true || typeof forkArg === 'string';
+  if (forkRequested) {
+    if (input.session_id !== undefined) {
+      return 'error: execute_prompt cannot set both "fork" and "session_id" -- session_id is resume shorthand, and fork branches a new session instead of resuming. Specify only one.';
+    }
+    if (input.resume !== true) {
+      return 'error: execute_prompt cannot set both "fork" and a non-default "resume" -- fork branches a new session instead of resuming. Specify only one.';
+    }
   }
 
   // Validate substitution keys before any I/O or member resolution.
@@ -775,6 +849,12 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
   // confirmed stall settles the pending dispatch immediately and surfaces a
   // typed 'stalled' error instead of hanging.
   const stallAbortController = new AbortController();
+  // apra-fleet-25yl.1.2: input.timeout_s is the real per-dispatch stall
+  // baseline now, not merely an inactivity kill on stdout/stderr -- see the
+  // schema description on `timeout_s` above. A caller that omits timeout_s
+  // gets a 300s baseline (the schema default), a deliberate change from the
+  // previously silent 150s DEFAULT_STALL_THRESHOLD_MS fallback.
+  const stallThresholdMs = (input.timeout_s ?? 300) * 1000;
   stallDetector.add(agent.id, {
     sessionId: null,
     logFilePath: null,
@@ -785,6 +865,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     memberName: agent.friendlyName,
     provisional: true,
     stallReported: false,
+    thresholdMs: stallThresholdMs,
     onStall: () => {
       // Stall detector already wrote 'unknown' to the statusline before calling here.
       // Our job: clear in-process state so the member can accept new calls.
@@ -814,7 +895,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     : `${resolvedWorkFolder}/${promptFileName}`;
 
   const strategy = getStrategy(agent);
-  const cmds = getOsCommands(getAgentOS(agent));
+  const cmds = getOsCommands(getAgentOS(agent), getAgentShell(agent));
   const provider = getProvider(agent.llmProvider);
 
   const authPrefix = buildAuthEnvPrefix(agent, getAgentOS(agent));
@@ -841,7 +922,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     resolvedModel = tiers[resolvedModel as keyof typeof tiers] ?? resolvedModel;
   }
 
-  const scope = new LogScope('execute_prompt', `[${resolvedModel}] resume=${input.resume} timeout=${input.timeout_s ?? 300}s ${truncateForLog(maskSecrets(input.prompt), getLogPreviewChars())}`, agent);
+  const scope = new LogScope('execute_prompt', `[${resolvedModel}] resume=${input.resume} fork=${input.fork} timeout=${input.timeout_s ?? 300}s ${truncateForLog(maskSecrets(input.prompt), getLogPreviewChars())}`, agent);
 
   // Resume semantics (apra-fleet-eft.78.1). `resume` is boolean | string:
   //  - true   -> best-effort resume of the member's stored last session; a
@@ -855,12 +936,33 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
   const explicitResumeId = (typeof input.session_id === 'string' && input.session_id.trim().length > 0)
     ? input.session_id.trim()
     : (typeof input.resume === 'string' && input.resume.length > 0 ? input.resume : undefined);
-  const resumeRequested = input.resume === true || explicitResumeId !== undefined;
+  // Fork semantics (apra-fleet-lmtg.5) mirror resume's SHAPE but BRANCH instead
+  // of continuing in place. `fork` is boolean | string:
+  //  - true   -> best-effort fork of the member's stored last session; a
+  //              stale/unknown stored session logs a warning and falls back to a
+  //              plain FRESH session (analogous to resume=true), never a hard error.
+  //  - string -> EXPLICIT fork of exactly that source id -- an unknown/expired
+  //              source is a TERMINAL session_not_found (like an explicit resume).
+  // The mutual-exclusivity guard above only lets fork through with resume at its
+  // DEFAULT (true), so fork must SUPERSEDE that default resume here: a fork
+  // request forces resuming off so the dispatch mints a fresh distinct output
+  // session id instead of continuing the stored one in place.
+  // apra-fleet-3swo.42: derived from the SAME normalised forkArg the top-of-
+  // function mutual-exclusivity guard computed forkRequested from (no second,
+  // independently-trimmed copy of the rule). Deliberately NOT gated on
+  // `.length > 0`: an explicit fork string that trims to '' (fork: '' or
+  // fork: '   ') must still be an EXPLICIT id -- just an invalid one -- so it
+  // takes the explicit-id branch below (terminal session_not_found, no LLM
+  // call) instead of being mistaken for the fork===true best-effort path.
+  const explicitForkId = typeof forkArg === 'string' ? forkArg : undefined;
+  // forkRequested is already computed at the top of executePrompt for the
+  // fork/resume mutual-exclusivity guard (apra-fleet-lmtg.4) -- reuse it here.
+  const resumeRequested = (input.resume === true || explicitResumeId !== undefined) && !forkRequested;
   const resumeTargetId = explicitResumeId ?? agent.sessionId;
-  // An explicit-id resume must never silently degrade to a fresh session: that
-  // is exactly the wrong-context dispatch this feature forbids. resume=true and
-  // resume=false keep their pre-existing transparent recovery.
-  const allowFreshSessionFallback = explicitResumeId === undefined;
+  // An explicit-id resume OR an explicit-id fork must never silently degrade to a
+  // fresh session: that is exactly the wrong-context dispatch this feature
+  // forbids. resume=true/false and fork=true keep their transparent recovery.
+  const allowFreshSessionFallback = explicitResumeId === undefined && explicitForkId === undefined;
   const resuming = !!(resumeRequested && resumeTargetId && provider.supportsResume());
   const isCallerMinted = provider.sessionIdStrategy().type === 'caller-minted';
   const mintedId = isCallerMinted
@@ -889,6 +991,73 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     }
   }
 
+  // Fork mode resolution (apra-fleet-lmtg.5). Resolved AFTER the resume gate
+  // (the two are mutually exclusive, guarded before member resolution). Fork
+  // requires a fork-capable provider; when active it produces a ForkDescriptor
+  // that buildAgentPromptCommand (fork-prov lane, apra-fleet-lmtg.2) turns into
+  // the provider's own source-seeded, new-session-id fork invocation.
+  let forkActive = false;
+  let forkSourceId: string | undefined;
+  if (forkRequested) {
+    // fork requires provider.supportsFork(): a fork request against a provider
+    // whose CLI cannot fork is surfaced as a clear TERMINAL error, never
+    // silently downgraded to a plain fresh/resume dispatch (the wrong behavior).
+    if (!provider.supportsFork?.()) {
+      scope.abort(`fork rejected -- provider "${provider.name}" does not support fork-mode dispatch (no LLM call)`);
+      inFlightAgents.delete(agent.id);
+      stallDetector.remove(agent.id);
+      writeStatusline(new Map([[agent.id, 'idle']]));
+      return {
+        text: `[FAIL] execute_prompt on "${agent.friendlyName}" rejected -- provider "${provider.name}" does not support fork-mode dispatch. No LLM call was made. Re-dispatch without fork (resume=true/false), or use a fork-capable provider.`,
+        structuredContent: { isError: true, reason: 'fork_unsupported' },
+      };
+    }
+    if (explicitForkId !== undefined) {
+      // Terminal source-not-found gate, mirroring the explicit-resume gate: an
+      // unknown/expired source id has no context to branch from, so reject
+      // BEFORE any spawn with a structured session_not_found and NO LLM call.
+      const forkable = isKnownSession(agent.id, explicitForkId) || explicitForkId === agent.sessionId;
+      if (!forkable) {
+        scope.abort(`explicit fork rejected -- source session "${explicitForkId}" is unknown/expired (no LLM call)`);
+        inFlightAgents.delete(agent.id);
+        stallDetector.remove(agent.id);
+        writeStatusline(new Map([[agent.id, 'idle']]));
+        return {
+          text: `[FAIL] execute_prompt on "${agent.friendlyName}" rejected -- source session "${explicitForkId}" cannot be forked (unknown or expired). No LLM call was made. Rebuild the context and re-dispatch with a full, self-contained prompt (fork=false/resume=false), or fork=true for best-effort branching from the member's stored session.`,
+          structuredContent: { isError: true, reason: 'session_not_found', sessionId: explicitForkId },
+        };
+      }
+      forkSourceId = explicitForkId;
+      forkActive = true;
+    } else {
+      // fork === true: best-effort branch from the member's stored last session.
+      // A stale/unknown stored session (or none at all) is NOT a hard error --
+      // log a warning and fall through to a plain FRESH session, mirroring
+      // resume=true's transparent recovery.
+      const stored = agent.sessionId;
+      if (stored && isKnownSession(agent.id, stored)) {
+        forkSourceId = stored;
+        forkActive = true;
+      } else {
+        scope.info(`fork=true: stored session ${stored ? `"${stored}" is stale/unknown` : 'is absent'} -- falling back to a fresh session`);
+        forkActive = false;
+      }
+    }
+  }
+
+  // Mint a fresh distinct output session id for the forked conversation (never
+  // reuse the source id): mintedId is already a freshly minted uuid here because
+  // fork forced resuming off above (see resumeRequested). It IS emitted as an
+  // explicit `--session-id` CLI flag in fork mode (see ForkDescriptor.newSessionId
+  // and provider.forkFlag) -- the CLI honors a caller-supplied session id even
+  // when forking, so we pre-mint and pass it rather than scraping the CLI's own
+  // minted id back out of the response afterward. The same id also drives
+  // recordKnownSession, the stall-detector log path, and the post-dispatch
+  // session bookkeeping below.
+  const forkDescriptor = forkActive && forkSourceId
+    ? { sourceSessionId: forkSourceId, newSessionId: mintedId ?? uuid() }
+    : undefined;
+
   const promptOpts = {
     folder: resolvedWorkFolder,
     promptFile: promptFileName,
@@ -900,6 +1069,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     maxTurns: input.max_turns,
     inv: scope.getInv(),
     agentName: input.agent,
+    fork: forkDescriptor,
   };
 
   // apra-fleet issue #390: session log paths live on the MEMBER's machine, under
@@ -929,18 +1099,63 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     sessionId: activePreSpawnSid,
     logFilePath: resolvedLogPath,
     provisional: !resolvedLogPath,
+    thresholdMs: stallThresholdMs,
   });
 
   const claudeCmd = authPrefix + cmds.buildAgentPromptCommand(provider, promptOpts);
 
   // apra-fleet-6z8.1: the per-invocation durable stdout mirror the unix prompt
-  // wrapper tees to (see durableOutputPath / buildAgentPromptCommand). Windows
-  // members have no such companion tee, so recovery is skipped for them.
-  const durablePath = getAgentOS(agent) === 'windows' ? undefined : durableOutputPath(scope.getInv());
+  // wrapper tees to (see durableOutputPath / buildAgentPromptCommand). A
+  // PowerShell Windows member has no such companion tee, so recovery is
+  // skipped for it.
+  //
+  // apra-fleet-7dir.5.4: a Windows member registered as gitbash runs
+  // WindowsGitBashCommands, which INHERITS LinuxCommands.buildAgentPromptCommand
+  // -- so it has already been teeing its stdout to /tmp/.fleet-out-<inv>.json
+  // on every dispatch, with nothing reading it and (because extraPaths was
+  // empty) nothing deleting it. Enabling the mirror for gitbash both turns
+  // recovery on for that member class and makes the file get cleaned up.
+  // This gate and the `unsupported` flag passed to recoverOrphanedDispatch
+  // below are ONE decision: recoverOrphanedDispatch short-circuits on
+  // `unsupported || !durablePath`, so they must always agree -- hence the
+  // single shared predicate.
+  //
+  // LOCAL agents are deliberately excluded from the flip: orphan recovery
+  // exists for a torn-down SSH channel, which a local spawn does not have, and
+  // deletePromptFile's local branch would fs.unlinkSync('/tmp/...') through
+  // Node on Windows (resolving to C:\tmp), not the MSYS /tmp bash teed to.
+  // Non-Windows members (local or remote) keep today's behaviour verbatim.
+  const durableMirrorSupported = getAgentOS(agent) !== 'windows'
+    || (getAgentShell(agent) === 'gitbash' && agent.agentType !== 'local');
+  const durablePath = durableMirrorSupported ? durableOutputPath(scope.getInv()) : undefined;
   const dispatchStartedAt = Date.now();
 
-  const timeoutMs = (input.timeout_s ?? 300) * 1000;
   const maxTotalMs = input.max_total_s !== undefined ? input.max_total_s * 1000 : undefined;
+  // apra-fleet-25yl.2.1: the exec-level ROLLING (inactivity) deadline handed to
+  // strategy.execCommand() is no longer provider-blind. It used to be
+  // `timeout_s` for everyone, which is a false kill for the batch-only
+  // providers (they emit nothing on this channel until the turn ends) and the
+  // only working stall signal for the providers with no pollable transcript.
+  // The per-provider answer lives in ONE named place -- ProviderAdapter
+  // .execTimeoutSource() -- so a newly added provider must state its own
+  // (a compile error if it does not) instead of inheriting a default branch.
+  //
+  // NOTE: input.timeout_s still reaches the StallDetector as thresholdMs for
+  // EVERY provider (see stallThresholdMs above). This decision governs the
+  // exec-channel timer only; it must not be used to skip that threading.
+  const execTimeoutSource = provider.execTimeoutSource();
+  const timeoutMs = execTimeoutSource === 'inactivity_timeout'
+    ? (input.timeout_s ?? 300) * 1000
+    // 'total_ceiling': mirror max_total_s, which can never bind before the
+    // caller's own hard ceiling does (a rolling inactivity window of
+    // max_total_s starts at dispatch start and only ever resets later).
+    // max_total_s ABSENT: there is no ceiling to mirror, so use a documented
+    // never-binds-first constant rather than silently falling back to
+    // timeout_s (which is exactly the coupling this change removes). It is
+    // deliberately a finite value well inside the int32 range setTimeout
+    // accepts -- Infinity or Number.MAX_SAFE_INTEGER would overflow and fire
+    // on the next tick, inverting this fix into an instant kill.
+    : (maxTotalMs ?? EXEC_TIMER_NEVER_BINDS_MS);
 
   // apra-fleet-y8q.1: every retry below (dispatch-exception, stale-session,
   // server-overloaded) re-dispatches with a FRESH session but used to reuse the
@@ -1003,7 +1218,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
         // via this repo's own getOsCommands() abstraction (src/os/*.ts,
         // already used the same way by list-members.ts/member-detail.ts for
         // credential-file checks) instead of a single hardcoded shell dialect.
-        const cmds = getOsCommands(getAgentOS(agent));
+        const cmds = getOsCommands(getAgentOS(agent), getAgentShell(agent));
         const projPath = `${resolvedWorkFolder}/${dirs.project}`;
         const userPath = `~/${dirs.home}`;
         const [projResult, userResult] = await Promise.all([
@@ -1094,6 +1309,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
         sessionId: mintedId,
         logFilePath: logPath,
         provisional: !logPath,
+        thresholdMs: stallThresholdMs,
       });
     }
   };
@@ -1125,6 +1341,41 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
   // runGitStep's authHealAttempted shape (fleet-sprint/runner.js:616) -- a
   // repeat trust failure after the heal is terminal, never looped.
   let trustHealAttempted = false;
+  // apra-fleet-hzeb.2: a provider usage/quota limit (e.g. Claude's 429) can
+  // never be cured by a fresh session, so it must short-circuit the
+  // stale-session and server-overloaded retries below rather than burning the
+  // shared retryBudget() waiting out a window that is already known. Checked
+  // immediately after EVERY provider.parseResponse(result) call in the
+  // dispatch path (initial dispatch, stale-session retry, overloaded retry,
+  // orphan recovery, trust-heal retry) -- and regardless of result.code,
+  // since a 0-exit result event whose text carries the limit message must not
+  // be returned as a success response either.
+  const checkUsageLimit = (r: SSHExecResult, p: ParsedResponse): ExecutePromptResult | null => {
+    const signal = provider.detectUsageLimit(r, p);
+    if (!signal) return null;
+    // Accurate finally-block exit logging (scope.fail, not scope.abort) even
+    // when this fires on the very first parse, before the shared
+    // `_epExitCode = result.code` assignment below would otherwise run.
+    _epExitCode = r.code;
+    scope.info(`usage limit detected -- resumes ~${signal.resumeAt} (${signal.resumeAtSource})`);
+    // Session bookkeeping mirrors the max_turns path: record/touch the
+    // session id when present so fleet-sprint can resume the SAME session
+    // after the pause instead of starting a fresh one that has lost context.
+    if (p.sessionId) {
+      recordKnownSession(agent.id, p.sessionId);
+      touchAgent(agent.id, p.sessionId);
+    }
+    return {
+      text: `[FAIL] execute_prompt on "${agent.friendlyName}" hit a provider usage limit (resumes ~${signal.resumeAt}, ${signal.resumeAtSource}): ${signal.message}`,
+      structuredContent: {
+        isError: true,
+        reason: 'usage_limit',
+        usageLimit: signal,
+        ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+        ...(p.usage ? { usage: { input_tokens: p.usage.input_tokens, output_tokens: p.usage.output_tokens, total_tokens: p.usage.input_tokens + p.usage.output_tokens } } : {}),
+      },
+    };
+  };
   try {
     let result;
     try {
@@ -1158,12 +1409,16 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
       if (budget.exhausted) throw dispatchErr;
       scope.info(`[${resolvedModel}] retrying -- dispatch exception: ${dispatchErr.message}`);
       await tryKillPid(agent, strategy, cmds);
-      const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false };
+      const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false, fork: undefined };
       const retryCmd = authPrefix + cmds.buildAgentPromptCommand(provider, freshOpts);
       result = await strategy.execCommand(retryCmd, budget.timeoutMs, budget.maxTotalMs, onPidCaptured, dispatchSignal);
     }
     let parsed = provider.parseResponse(result);
     if (parsed.usage) _epUsage = parsed.usage;
+    {
+      const usageLimitResult = checkUsageLimit(result, parsed);
+      if (usageLimitResult) return usageLimitResult;
+    }
 
     // apra-fleet-eft.40.3: workspace-not-trusted degrades composed permissions
     // (project-scoped allow entries silently dropped) without killing the CLI process --
@@ -1184,18 +1439,27 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
     // ONLY the best-effort resume=true mode gets this transparent retry-fresh
     // recovery. An explicit session-id resume (string) deliberately does NOT --
     // its caller asserted context dependence, so a not-found id is terminal.
-    if (result.code !== 0 && input.resume === true && agent.sessionId) {
+    // apra-fleet-lmtg.5: gate on allowFreshSessionFallback too, so an explicit
+    // fork (fork="<id>") never degrades here. The mutual-exclusivity guard keeps
+    // input.resume at its default true for ANY fork request, so `input.resume
+    // === true` alone would also fire for an explicit fork -- a silent
+    // wrong-context fresh dispatch the explicit-fork gate exists to prevent.
+    // allowFreshSessionFallback is false only for explicit resume/fork; it stays
+    // true for resume=true and fork=true, which the AC permits to degrade.
+    if (result.code !== 0 && allowFreshSessionFallback && input.resume === true && agent.sessionId) {
       // apra-fleet-y8q.1: share the remaining max_total_s budget with this
       // retry too -- skip it outright once exhausted (see retryBudget above).
       const staleBudget = retryBudget();
       if (!staleBudget.exhausted) {
         scope.info(`[${resolvedModel}] retrying -- stale session`);
         await tryKillPid(agent, strategy, cmds);
-        const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false };
+        const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false, fork: undefined };
         const retryCmd = authPrefix + cmds.buildAgentPromptCommand(provider, freshOpts);
         result = await strategy.execCommand(retryCmd, staleBudget.timeoutMs, staleBudget.maxTotalMs, onPidCaptured, dispatchSignal);
         parsed = provider.parseResponse(result);
         if (parsed.usage) _epUsage = parsed.usage;
+        const usageLimitResult = checkUsageLimit(result, parsed);
+        if (usageLimitResult) return usageLimitResult;
       }
     }
 
@@ -1210,11 +1474,13 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
         scope.info(`[${resolvedModel}] retrying -- server overloaded`);
         await tryKillPid(agent, strategy, cmds);
         await new Promise(r => setTimeout(r, SERVER_RETRY_DELAY_MS));
-        const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false };
+        const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false, fork: undefined };
         const retryCmd = authPrefix + cmds.buildAgentPromptCommand(provider, freshOpts);
         result = await strategy.execCommand(retryCmd, overloadBudget.timeoutMs, overloadBudget.maxTotalMs, onPidCaptured, dispatchSignal);
         parsed = provider.parseResponse(result);
         if (parsed.usage) _epUsage = parsed.usage;
+        const usageLimitResult = checkUsageLimit(result, parsed);
+        if (usageLimitResult) return usageLimitResult;
       }
     }
 
@@ -1285,8 +1551,15 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
         cmds,
         pid: capturedPid,
         durablePath,
-        unsupported: getAgentOS(agent) === 'windows',
+        // apra-fleet-7dir.5.4: the SAME predicate that decides `durablePath`
+        // above -- the mirror and recovery are one decision, and enabling
+        // either alone is inert (no file to read / a file nothing reads).
+        unsupported: !durableMirrorSupported,
         os: getAgentOS(agent),
+        // Live for gitbash members now that `unsupported` no longer
+        // short-circuits every Windows member: it selects the POSIX
+        // `kill -0` / `cat` probes over the PowerShell ones (apra-fleet-7dir.2.4).
+        shell: getAgentShell(agent),
         maxWaitMs: maxTotalMs !== undefined ? Math.max(maxTotalMs - (Date.now() - dispatchStartedAt), 0) : undefined,
         scope,
       });
@@ -1302,11 +1575,14 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
       if (recovery.status === 'recovered' && recovery.stdout) {
         // Feed the durable output through the normal provider parse path,
         // exactly as if it had arrived on the original channel.
-        const recoveredParsed = provider.parseResponse({ stdout: recovery.stdout, stderr: result.stderr ?? '', code: 0 });
+        const recoveredResult: SSHExecResult = { stdout: recovery.stdout, stderr: result.stderr ?? '', code: 0 };
+        const recoveredParsed = provider.parseResponse(recoveredResult);
         if (recoveredParsed.result && recoveredParsed.result.trim() !== '') {
           scope.info(`recovered the real result from the durable output file after a false-alarm empty_response (waited ${Math.round((recovery.waitedMs ?? 0) / 1000)}s)`);
           parsed = recoveredParsed;
           if (parsed.usage) _epUsage = parsed.usage;
+          const usageLimitResult = checkUsageLimit(recoveredResult, recoveredParsed);
+          if (usageLimitResult) return usageLimitResult;
         }
       }
 
@@ -1332,11 +1608,13 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
         const healBudget = retryBudget();
         if (!healBudget.exhausted) {
           await tryKillPid(agent, strategy, cmds);
-          const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false };
+          const freshOpts = { ...promptOpts, sessionId: isCallerMinted ? uuid() : undefined, resuming: false, fork: undefined };
           const retryCmd = authPrefix + cmds.buildAgentPromptCommand(provider, freshOpts);
           result = await strategy.execCommand(retryCmd, healBudget.timeoutMs, healBudget.maxTotalMs, onPidCaptured, dispatchSignal);
           parsed = provider.parseResponse(result);
           if (parsed.usage) _epUsage = parsed.usage;
+          const usageLimitResult = checkUsageLimit(result, parsed);
+          if (usageLimitResult) return usageLimitResult;
         }
       }
 
@@ -1352,12 +1630,18 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
       }
     }
 
-    // Session-id assertion: returned id must match the one we minted/resumed
+    // Session-id assertion: returned id must match the one we minted/resumed.
+    // apra-fleet-lmtg.5: a fork now gets the SAME assertion as any other
+    // caller-minted session. mintedId is explicitly passed to the CLI as
+    // --session-id even in fork mode (provider.forkFlag/buildForkFlag), and the
+    // CLI honors it -- so it is no longer a placeholder the CLI silently
+    // discards, and a genuine mismatch here is a real signal worth catching
+    // rather than something to exempt.
     const expectedSid = resuming ? resumeTargetId : (isCallerMinted ? mintedId : undefined);
     const isMismatch = expectedSid && parsed.sessionId && parsed.sessionId !== expectedSid;
     if (isMismatch) {
       scope.info(`session-id mismatch: expected=${expectedSid} got=${parsed.sessionId} -- not persisting`);
-      if (!allowFreshSessionFallback && explicitResumeId !== undefined) {
+      if (!allowFreshSessionFallback && (explicitResumeId !== undefined || explicitForkId !== undefined)) {
         inFlightAgents.delete(agent.id);
         stallDetector.remove(agent.id);
         writeStatusline(new Map([[agent.id, 'idle']]));
@@ -1410,6 +1694,7 @@ export async function executePrompt(input: ExecutePromptInput, extra?: any): Pro
         sessionId: finalSid,
         logFilePath: postLogPath,
         provisional: !postLogPath,
+        thresholdMs: stallThresholdMs,
       });
     }
     clearStoredPid(agent.id);
