@@ -8,7 +8,7 @@ out by failing. This plugin adds:
 1. **A SessionStart hook.** At startup, and again after resume, `/clear` and context compaction,
    it puts a short note into the session:
    1. the session's KB scope (for example `KB scope for this session: github.com/acme/widgets`),
-      or a plain warning that every kb_* call will fail in this folder and why;
+      or a plain warning that the kb_* calls will fail in this folder and why;
    2. six short usage rules: recall once at the start of a code task (`kb_query` with
       CONFIRMED and INFERRED, limit 5); capture only a trap or unenforced rule that one file does
       not reveal, after checking it is not already there; report refusals as they are; correct a
@@ -27,8 +27,8 @@ out by failing. This plugin adds:
    folder is in no git repository, or in one without `origin`) and the note lists the
    repositories directly below it, one line each (`folder: host/path`, plus `(+N more
    checkouts)` when worktrees or other clones share an origin), read from files only with no
-   git call, at most 500 entries and 1 s. It says to pass `repo_folder` on every kb_* and code_*
-   call, the folder of the checkout being worked in relative to the opened folder, to recall once
+   git call, at most 500 entries and 1 s. It says to pass `repo_folder` on the kb_* and code_*
+   calls that take it, the folder of the checkout being worked in relative to the opened folder, to recall once
    per repository and to capture in the one repository whose files prove the lesson. What it
    says depends on the running server (`kb_repo_folder` in `server.json`): with the field, the
    note above; with a running server that lacks it and at least one repository listed, one line
@@ -37,7 +37,9 @@ out by failing. This plugin adds:
    line to check `kb_query`'s schema for `repo_folder` first. A folder in no repository with
    nothing listed below gets one line that names `repo_folder`. When the scan was cut and
    nothing was listed, the note says repositories are not listed, never that there are none.
-   An origin that comes from an included config file is not found, and a checkout whose origin
+   An origin that comes from an included config file is not found. When git is set to rewrite a
+   normal URL (`insteadOf`), the list shows the name before the rewrite; calls are not affected,
+   because they use the folder. A checkout whose origin
    may be a git alias (`gh:owner/name`, or a URL with `::`) is listed without a repository name. Links, junctions and names with
    control characters or over 100 characters are skipped, and a raw origin URL is never printed.
 4. **A SubagentStart hook.** The same script runs when a subagent starts. In a parent folder it
@@ -116,7 +118,8 @@ The hook reproduces apra-fleet's rule (unchanged since 0.4.6) for an interactive
 | 3 | In no git repository | `KB scope: none`, kb_* calls will fail with `E-SELF-NOT-A-REPO`; open Claude Code inside the repository (one session per repository). If repositories sit directly below the folder, the parent-folder note (a kb_* call there passes `repo_folder`) replaces this line |
 | 4 | In a repository with no `origin` | `KB scope: none`, kb_* calls will fail with `E-SELF-NO-REMOTE`; code tools still work. If repositories sit directly below it, the parent-folder note replaces this line: a kb_* call passes `repo_folder`, and a code_* call without it uses this outer repository |
 
-The rules are left out in cases 3 and 4, since they could only lead to failing calls. Fleet scopes
+The rules 1 to 6 are left out in cases 3 and 4 unless the parent-folder note is shown, since they
+could only lead to failing calls. Fleet scopes
 by the folders Claude Code offers it; if you add more directories to a session, fleet uses the first
 one that is a repository with an origin, which the hook cannot see. The first kb_* call's answer is
 authoritative.

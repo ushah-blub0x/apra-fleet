@@ -59,7 +59,11 @@ repository:
    user to name or add one. Repositories added to the session later work too.
 4. Whether this fleet takes `repo_folder`: load `kb_query` and look for a `repo_folder` input in
    its schema; do not compare version numbers. A tool's name alone does not show its inputs, so
-   load it first. Without that input, skip kb_* and code_* calls from a parent folder.
+   load it first. Without that input, skip kb_* and code_* calls from a parent folder. Exception:
+   a parent folder that is itself inside a repository without an origin and has no readable
+   `server.json`: if `kb_query`'s loaded schema has no `repo_folder` input, skip kb_* calls and
+   call code_* without it (it then uses the outer repository); load the tool first, its name
+   alone does not show its inputs.
 5. Otherwise `cd` inside the session does not change the scope. Outside a parent folder, one
    session serves one repository; to work on several, open one session per repository (in Claude
    Code, `claude agents` manages your sessions from one view).
@@ -174,8 +178,8 @@ rejected`); treat those the same way.
 
 | # | Code | Meaning | What to do |
 |---|---|---|---|
-| 1 | `E-SELF-NOT-A-REPO` | The session's folder is in no git repository | In a folder that holds repositories, the call left out `repo_folder`: pass it. Otherwise stop using kb_* here; the user opens the agent CLI inside the repository |
-| 2 | `E-SELF-NO-REMOTE` | The repository has no `origin` remote | In a folder that holds repositories, the call left out `repo_folder`: pass it. Otherwise stop using kb_* here; tell the user. Code tools still work |
+| 1 | `E-SELF-NOT-A-REPO` | The session's folder is in no git repository | In a folder that holds repositories, the call left out `repo_folder`: pass it. If the call passed one, that folder is in no git repository: pass the folder of another repository, or skip the call. Otherwise stop using kb_* here; the user opens the agent CLI inside the repository |
+| 2 | `E-SELF-NO-REMOTE` | The repository has no `origin` remote | In a folder that holds repositories, the call left out `repo_folder`: pass it. If the call passed one, that folder's repository has no origin: pass the folder of another repository, or skip the call. Otherwise stop using kb_* here; tell the user. Code tools still work |
 | 3 | `E-SELF-NO-WORKFOLDER` | Fleet could not read the session's folders, or none is on this machine | If the message says asking the client failed, retry once; otherwise tell the user |
 | 4 | `E-SCOPE-KEY-REMOVED` | A call passed `repo`, `repo_path` or `repo_remote_url` | Drop the key; scope comes from the session |
 | 5 | `E-NO-BASIS` | The capture cites no `source_files` | Cite the files that show the claim, or do not capture |
@@ -188,7 +192,7 @@ rejected`); treat those the same way.
 | 12 | `E-KB-HTTP-PROJECT-MISMATCH` | The remote KB serves a different project | Tell the user; their KB setup points at the wrong server |
 | 13 | `E-MEMBER-VIEW-READ-ONLY` | `kb_feedback` in a member session | Tell the user the id and correction |
 | 14 | `E-KB-OFF` | Member sessions only, on fleet builds that have it: the member runs a sprint dispatched with the knowledge bank off. Nothing was read or changed | Do the task without the KB; do not retry kb_* in this session |
-| 15 | `E-REPO-FOLDER-INVALID` | `repo_folder` does not name a usable repository: the folder is missing, is outside the opened folders, exists under two of them, or only belongs to the repository around it | Pass the folder of a listed checkout, relative to the session folder |
+| 15 | `E-REPO-FOLDER-INVALID` | `repo_folder` does not name a usable repository: the folder is missing, is outside the opened folders, exists under two of them, or only belongs to the repository around it | Pass the folder of a listed checkout, relative to the session folder; when the folder exists under two opened folders, pass its absolute path |
 | 16 | `E-REPO-FOLDER-UNSUPPORTED` | `repo_folder` is not accepted here: a member session, a client that offers no usable folders, or a tool that does not take the input | Call it without `repo_folder` only where the session folder itself is a repository; otherwise skip the call |
 
 ### E-KB-HTTP-AUTH reasons

@@ -279,16 +279,20 @@ summary shows `Claude KB: fleet-kb installed` or `skipped: <reason>`.
 **Parent folders.** A session opened in a folder that holds several
 repositories (the folder is in no git repository, or in one without `origin`)
 gets a note listing the repositories directly below it, so it can pass
-`repo_folder` on every kb_* and code_* call and recall and capture per
+`repo_folder` on the kb_* and code_* calls that take it and recall and capture per
 repository. The hook and a SubagentStart hook (same script, which prints the
 note without the rules) build the list from files only, with no git call,
 bounded to 500 entries and 1 s; links, junctions, names with control
 characters or over 100 characters are skipped, and a raw origin URL is never
 printed. The wording depends on the running server's `kb_repo_folder` field in
-`server.json`: present gives the full note; a readable `server.json` without
-it gives a single line telling the user to update and restart apra-fleet
-(and to skip kb_* and code_* calls meanwhile); an unreadable one gives the note
-plus a line to check `kb_query`'s schema for `repo_folder`. Because servers
+`server.json`: present gives the full note; a running server without the field
+and at least one repository listed gives a single line telling the user to
+update and restart apra-fleet (and to skip kb_* and code_* calls meanwhile), or,
+for a folder inside a repository without `origin`, the no-remote text plus an
+update sentence (folder path shown with control characters replaced by `?`);
+nothing listed keeps the old text; no readable `server.json`, or one left by a
+stopped server, gives the full note plus a line to check `kb_query`'s schema
+for `repo_folder`. Because servers
 without the field get the update line, the server change that adds
 `kb_repo_folder` must ship before or with this plugin version. Checkouts are
 grouped by normalised origin, and a main checkout is preferred over a

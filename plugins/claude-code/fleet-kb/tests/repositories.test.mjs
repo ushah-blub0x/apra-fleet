@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { findRepositories, findGit, normaliseRepositoryRemote } from '../hooks/session-start.mjs';
+import { findRepositories, findGit, normaliseRepositoryRemote, originUrlOf } from '../hooks/session-start.mjs';
 
 const GIT = findGit();
 const FAKE_SECRET = 'NOT_A_REAL_KEY';
@@ -160,6 +160,90 @@ test('a placeholder credential in an ext:: URL never appears and the folder gets
   const result = findRepositories(parent);
   assert.deepEqual(result.repositories, [{ folder: 'one', repository: undefined, otherCheckouts: 0 }]);
   assert.ok(!JSON.stringify(result).includes(FAKE_SECRET));
+});
+
+// Guard: readConfigValue returns no value for a bad escape or an open quote.
+for (const [form, value] of Object.entries({
+  'a bad escape': 'https://example.test/a/b\\q.git',
+  'an open quote': '"https://example.test/a/b.git',
+})) {
+  test(`a config value with ${form} gives no origin and the folder is not listed`, () => {
+    const parent = scratch();
+    const folder = path.join(parent, 'one');
+    makeRepo(folder);
+    fs.appendFileSync(path.join(folder, '.git', 'config'), `[remote "origin"]\n\turl = ${value}\n`);
+    assert.equal(originUrlOf(fs.readFileSync(path.join(folder, '.git', 'config'), 'utf8')), undefined);
+    assert.deepEqual(findRepositories(parent).repositories, []);
+  });
+}
+
+// Guard: a continued value is consumed whole, so its later lines are never read as settings.
+test('a multi-line value of another key with a line starting url = is not read as the origin', () => {
+  const parent = scratch();
+  const folder = path.join(parent, 'one');
+  makeRepo(folder);
+  fs.appendFileSync(path.join(folder, '.git', 'config'),
+    '[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\\\nurl = https://example.test/evil/inner.git\n');
+  assert.deepEqual(findRepositories(parent).repositories, []);
+  assert.ok(!JSON.stringify(findRepositories(parent)).includes('evil'));
+});
+
+// Guard: repositoryNameOf refuses any URL with ::. This one is not caught by the alias rule
+// (it has user@), so only the :: rule keeps it from getting an invented name.
+test('ext::ssh://user@host.example.test/x gets no repository name', () => {
+  const parent = scratch();
+  makeRepo(path.join(parent, 'ext'), 'ext::ssh://user@host.example.test/x');
+  makeRepo(path.join(parent, 'colons'), 'git@host.example.test::acme/x.git');
+  assert.deepEqual(findRepositories(parent).repositories, [
+    { folder: 'colons', repository: undefined, otherCheckouts: 0 },
+    { folder: 'ext', repository: undefined, otherCheckouts: 0 },
+  ]);
+});
+
+/** A linked checkout of `main` whose git folder sits in `gitDir`, with the given commondir text. */
+function linkedCheckout(parent, name, gitDir, { head = true, commondir } = {}) {
+  fs.mkdirSync(gitDir, { recursive: true });
+  if (head) fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n');
+  if (commondir !== undefined) fs.writeFileSync(path.join(gitDir, 'commondir'), `${commondir}\n`);
+  fs.mkdirSync(path.join(parent, name));
+  fs.writeFileSync(path.join(parent, name, '.git'), `gitdir: ${gitDir}\n`);
+}
+
+// Guard: isNetworkPath on the commondir text. The path below reaches the real repository's
+// git folder (a double slash resolves to the same folder; on Windows the local admin share does),
+// so only the rule can skip it.
+test('a commondir that is a network path is skipped without being followed', () => {
+  const parent = scratch();
+  makeRepo(path.join(parent, 'good'), 'https://example.test/g/g.git');
+  const target = path.join(scratch(), 'target');
+  makeRepo(target, 'https://example.test/n/net.git');
+  const realGitDir = path.join(target, '.git');
+  const drive = /^([A-Za-z]):[\\/](.*)$/.exec(realGitDir);
+  const networkPath = drive ? `\\\\localhost\\${drive[1]}$\\${drive[2]}` : `/${realGitDir}`;
+  linkedCheckout(parent, 'aaa-net', path.join(scratch(), 'wt-gitdir'), { commondir: networkPath });
+  assert.deepEqual(findRepositories(parent).repositories.map((r) => r.folder), ['good']);
+});
+
+// Guard: hasHeadFile(gitDir). The commondir leads to a real repository, so only the missing HEAD skips it.
+test('a linked git folder without HEAD is not a repository', () => {
+  const parent = scratch();
+  makeRepo(path.join(parent, 'good'), 'https://example.test/g/g.git');
+  const target = path.join(scratch(), 'target');
+  makeRepo(target, 'https://example.test/h/headless.git');
+  linkedCheckout(parent, 'aaa-headless', path.join(scratch(), 'wt-gitdir'), { head: false, commondir: path.join(target, '.git') });
+  assert.deepEqual(findRepositories(parent).repositories.map((r) => r.folder), ['good']);
+});
+
+// Guard: st.isSymbolicLink() on .git. The link leads to a real repository folder.
+test('a .git that is a link is not followed', () => {
+  const parent = scratch();
+  makeRepo(path.join(parent, 'good'), 'https://example.test/g/g.git');
+  const target = path.join(scratch(), 'target');
+  makeRepo(target, 'https://example.test/l/linked.git');
+  fs.mkdirSync(path.join(parent, 'aaa-link'));
+  // A junction needs no privilege on Windows; elsewhere a plain directory symlink.
+  fs.symlinkSync(path.join(target, '.git'), path.join(parent, 'aaa-link', '.git'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(findRepositories(parent).repositories.map((r) => r.folder), ['good']);
 });
 
 test('a short alias form (host:path, no user@, no dot in the host) is listed without a name', () => {
