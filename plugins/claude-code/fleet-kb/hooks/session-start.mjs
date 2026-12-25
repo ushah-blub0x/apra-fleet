@@ -376,15 +376,60 @@ export const CLIENTS = {
   agy: { opener: 'the agent CLI' },
 };
 
+// A folder that holds several repositories (the "parent" scope kind).
+export const MAX_PARENT_CHARS = 5000;
+export const MAX_LIST_CHARS = 1200;
+export const LOAD_TOOL_LINE = "If kb_query's loaded schema has no repo_folder input, skip kb_* and code_* calls; load the tool first, its name alone does not show its inputs.";
+export const UPDATE_LINE = '[fleet-kb] KB scope: none here. This folder holds several repositories and this apra-fleet cannot choose a repository per call: skip kb_* and code_* calls. If the user asks about the knowledge bank, tell them to update and restart apra-fleet.';
+const LIST_CUT_LINE = 'More repositories are not listed; any repository folder here works.';
+
+function repositoryLine(r) {
+  const more = r.otherCheckouts > 0 ? ` (+${r.otherCheckouts} more checkouts)` : '';
+  return `- ${r.folder}${r.repository ? `: ${r.repository}` : ''}${more}`;
+}
+
+/** The repository list lines, cut to MAX_LIST_CHARS (the cut line included) when needed. */
+function repositoryList(repositories, truncated) {
+  const lines = repositories.map(repositoryLine);
+  const fits = (ls) => ls.join('\n').length <= MAX_LIST_CHARS;
+  if (!truncated && fits(lines)) return lines;
+  const kept = [];
+  for (const line of lines) {
+    if (!fits([...kept, line, LIST_CUT_LINE])) break;
+    kept.push(line);
+  }
+  return [...kept, LIST_CUT_LINE];
+}
+
+function parentLines(scope, where) {
+  const lines = [
+    `KB scope: this folder (${where(scope.folder)}) has no KB or code index of its own; it holds the repositories listed below. A kb_* or code_* call here works only with repo_folder.`,
+    'a. Pass repo_folder on every kb_query, kb_context, kb_session_prime, kb_capture, kb_feedback and code_* call: the folder, relative to this one, of the checkout you are working in. Every other path in the call is relative to that repository. Repositories added to the session later work too. Choose it yourself; never ask the user to name or add a folder for recall.',
+    'b. Recall per repository (this replaces "once" in rule 2): when the work first touches a repository, kb_query it once, one call per repository. Leave out repositories the work does not touch.',
+    'c. Capture each lesson in the one repository whose files prove it, with source_files relative to that repository. If other repositories are involved, name them in the text. If it is unclear which repository it belongs to, ask the user; if nobody can answer, do not capture, and report the lesson.',
+    'd. Use code_* only in repositories the work touches. The first call in a repository may start an index build: let it finish before the first code_* call in another repository, and search the files meanwhile.',
+    'Repositories here (folder: repository):',
+    ...repositoryList(scope.repositories, scope.truncated),
+  ];
+  if (scope.loadToolFirst) lines.push(LOAD_TOOL_LINE);
+  return lines;
+}
+
 export function scopeLines(scope, client = CLIENTS.claude) {
   const where = (f) => f.replace(/\\/g, '/');
   switch (scope.kind) {
+    case 'parent':
+      return parentLines(scope, where);
+    case 'parent-unsupported':
+      return [UPDATE_LINE];
     case 'repo':
       return [scope.repository
         ? `KB scope for this session: ${scope.repository} (repository folder ${where(scope.folder)}). It is fixed for the session: cd does not change it.`
         : `KB scope for this session: the repository at ${where(scope.folder)}. Its origin is not a network remote, so a remote HTTP KB provider gets no repository identity for it; a local KB works. It is fixed for the session: cd does not change it.`];
     case 'not-a-repo':
-      return [`[fleet-kb] KB scope: none, not a git repository: kb_* calls fail (E-SELF-NOT-A-REPO); skip them, never git init. For the KB, open ${client.opener} in a repository.`];
+      return [scope.nothingBelow
+        ? `[fleet-kb] KB scope: none, not a git repository: no KB here, kb_* calls fail (E-SELF-NOT-A-REPO). Pass repo_folder if the work is in a git repository deeper below; otherwise skip kb_* and code_* calls, never git init. For the KB, open ${client.opener} in a repository.`
+        : `[fleet-kb] KB scope: none, not a git repository: kb_* calls fail (E-SELF-NOT-A-REPO); skip them, never git init. For the KB, open ${client.opener} in a repository.`];
     case 'no-remote':
       return [`KB scope: none. The repository at ${where(scope.folder)} has no origin remote, so every kb_* call in this session will fail with E-SELF-NO-REMOTE. Do not call kb_* tools, and do not add a remote to get past it. Code tools still work. If the user asks about the knowledge bank, tell them to open ${client.opener} inside a repository that has an origin remote.`];
     default:
@@ -396,13 +441,14 @@ export function scopeLines(scope, client = CLIENTS.claude) {
  * The additionalContext text, at most `cap` characters, or '' when there is
  * nothing worth saying. mode: 'full' (default) or 'scope-only'.
  */
-export function renderContext(scope, { mode = 'full', cap = MAX_CHARS, client } = {}) {
+export function renderContext(scope, { mode = 'full', cap, client } = {}) {
+  if (cap === undefined) cap = scope.kind === 'parent' ? MAX_PARENT_CHARS : MAX_CHARS;
   const scopePart = scopeLines(scope, client);
   if (scopePart.length === 0) return '';
   // Outside a repository the one short line is all a session needs.
-  if (scope.kind === 'not-a-repo') return fit(scopePart.join('\n'), cap);
+  if (scope.kind === 'not-a-repo' || scope.kind === 'parent-unsupported') return fit(scopePart.join('\n'), cap);
   // Rules are only useful when kb_* calls can succeed.
-  const rulesApply = scope.kind === 'repo' && mode !== 'scope-only';
+  const rulesApply = (scope.kind === 'repo' || scope.kind === 'parent') && mode !== 'scope-only';
   const head = [HEADER, ...scopePart];
   if (!rulesApply) return fit(head.join('\n'), cap);
   return renderRules(head, HOOK_RULES, cap);
@@ -559,7 +605,44 @@ export function interimNotice(pluginRoot, home = os.homedir(), env = process.env
     ? INTERIM_NOTICE : undefined;
 }
 
-const OWN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+/**
+ * Whether the running apra-fleet takes repo_folder: 'yes' (server.json says
+ * kb_repo_folder: true), 'no' (a server is running and the field is missing), or
+ * 'unknown' (server.json missing, unreadable, or left behind by a stopped server).
+ */
+export function repoFolderSupport(dataDir) {
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'));
+    if (!pidAlive(info?.pid)) return 'unknown';
+    return info.kb_repo_folder === true ? 'yes' : 'no';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Refine a no-scope result for a folder that holds repositories. Only a folder in
+ * no repository, or in one without an origin, is looked at; every other scope is
+ * returned as it is. Kinds added:
+ *   {kind: 'parent', folder, repositories, truncated, loadToolFirst}
+ *   {kind: 'parent-unsupported', folder, hasRepositories}  the running server cannot take repo_folder
+ *   {kind: 'not-a-repo', folder, nothingBelow: true}       nothing listed below
+ */
+export function resolveParentScope(dir, scope, dataDir) {
+  if (scope.kind !== 'not-a-repo' && scope.kind !== 'no-remote') return scope;
+  const found = findRepositories(dir);
+  const listed = found.repositories.length > 0;
+  const support = repoFolderSupport(dataDir);
+  if (support === 'no' && (listed || scope.kind === 'not-a-repo')) {
+    return { kind: 'parent-unsupported', folder: dir, hasRepositories: listed };
+  }
+  if (listed) {
+    return { kind: 'parent', folder: dir, repositories: found.repositories, truncated: found.truncated, loadToolFirst: support === 'unknown' };
+  }
+  return scope.kind === 'not-a-repo' ? { ...scope, nothingBelow: true } : scope;
+}
+
+const OWN_ROOT =path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 /**
  * The hook's stdout for one invocation ('' for nothing). Pure apart from git and
@@ -581,7 +664,8 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
       (Array.isArray(input?.workspacePaths) && typeof input.workspacePaths[0] === 'string' && input.workspacePaths[0]) || process.cwd();
     const gitPath = deps.gitPath !== undefined ? deps.gitPath : findGit(env);
     const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
-    const context = renderContext(resolveScope(dir, git), { mode: 'scope-only', client: CLIENTS.agy });
+    const scope = resolveParentScope(dir, resolveScope(dir, git), dataDir);
+    const context = renderContext(scope, { mode: 'scope-only', client: CLIENTS.agy });
     return context ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: context } }] }) : '';
   }
 
@@ -606,7 +690,7 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
   // The server already sends the rules: say only the scope, never the rules twice.
   const effective = mode === 'full' && serverSendsRules(pluginRoot, home) ? 'scope-only' : mode;
-  return say(renderContext(resolveScope(dir, git), { mode: effective }));
+  return say(renderContext(resolveParentScope(dir, resolveScope(dir, git), dataDir), { mode: effective }));
 }
 
 /**

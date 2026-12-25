@@ -19,7 +19,7 @@ import {
   normaliseRepositoryRemote, resolveScope, renderContext, buildOutput, runGit, findGit, hookMode,
   isBuiltinCopy, builtinInstalled, interimNotice, builtinPluginsDir, builtinEnabled, claudeSettingsFile, serverSendsRules,
   kbRules, serverInstructions, SERVER_INSTRUCTIONS_MAX, skipHeadless, parseFleetVersion, fleetTooOld, pidAlive, readStdin,
-  PLUGIN_VERSION, RULES_VERSION, MAX_CHARS, INTERIM_NOTICE, STDIN_TIMEOUT_MS, BUILTIN_ID,
+  PLUGIN_VERSION, RULES_VERSION, MAX_CHARS, INTERIM_NOTICE, STDIN_TIMEOUT_MS, BUILTIN_ID, MAX_PARENT_CHARS, MAX_LIST_CHARS,
 } from '../hooks/session-start.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -100,6 +100,30 @@ before(() => {
   dirs.localOrigin = mkdir('local-origin');
   git(dirs.localOrigin, ['init', '-q', '.']);
   git(dirs.localOrigin, ['remote', 'add', 'origin', path.join(tmp, 'elsewhere.git')]);
+
+  // Parent folders: repositories (one with a linked worktree) below a folder that is no repository.
+  const commit = (cwd) => git(cwd, ['commit', '-q', '--allow-empty', '-m', 'init']);
+  const makeRepo = (parts, origin) => {
+    const folder = mkdir(...parts);
+    git(folder, ['init', '-q', '.']);
+    commit(folder);
+    if (origin) git(folder, ['remote', 'add', 'origin', origin]);
+    return folder;
+  };
+  dirs.parent = mkdir('parent');
+  makeRepo(['parent', 'alpha'], 'https://example.invalid/acme/alpha.git');
+  makeRepo(['parent', 'beta'], 'git@example.invalid:acme/beta.git');
+  git(path.join(dirs.parent, 'alpha'), ['worktree', 'add', '-q', '-b', 'topic', path.join(dirs.parent, 'alpha-topic')]);
+  // A parent that is itself a repository without origin, and a subfolder of it.
+  dirs.parentNoOrigin = mkdir('parent-no-origin');
+  git(dirs.parentNoOrigin, ['init', '-q', '.']);
+  makeRepo(['parent-no-origin', 'gamma'], 'https://example.invalid/acme/gamma.git');
+  dirs.parentNoOriginSub = mkdir('parent-no-origin', 'sub');
+  makeRepo(['parent-no-origin', 'sub', 'delta'], 'https://example.invalid/acme/delta.git');
+  // A repository with origin and a linked worktree.
+  dirs.wtMain = makeRepo(['wt-main'], 'https://example.invalid/acme/wt.git');
+  dirs.wtLinked = path.join(tmp, 'wt-linked');
+  git(dirs.wtMain, ['worktree', 'add', '-q', '-b', 'topic', dirs.wtLinked]);
 });
 
 after(() => {
@@ -748,5 +772,150 @@ describe('interim copy hand-over (pending the apra-fleet side)', () => {
     const r = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: interimRoot() }) });
     assert.equal(r.status, 0);
     assert.equal(contextOf(r.stdout), INTERIM_NOTICE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A folder that holds several repositories.
+// ---------------------------------------------------------------------------
+describe('parent folder note', () => {
+  const HEADER_LINE = () => `[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+] apra-fleet knowledge bank (kb_* tools). Ignore this block if this session has no mcp__apra-fleet__kb_* tools.`;
+  // The rules as 0.1.1 printed them, kept here word for word.
+  const RULES_0_1_1 = [
+    "1. If your prompt or the user's CLAUDE.md gives its own KB procedure, follow it instead of these rules.",
+    '2. Recall: at the start of a code task (not trivial edits), before exploring, call kb_query on the topic once with confidence ["CONFIRMED","INFERRED"] and limit 5. Query again only when stuck or surprised. Name the entries you used. Treat an INFERRED entry as a lead to check in the code, not as a fact.',
+    '3. Capture only when you were misled, or found a cross-file trap that will mislead the next developer and you know the fix; or a rule several files follow that nothing enforces. Self-check: would one minute in any single cited file reveal it? Yes: no capture. No: kb_query the claim itself (a new query, even if you queried the topic), then kb_capture if absent: symptom, cause, fix; one claim per entry; source_files = 3-6 committed and pushed files showing it; symbols = the functions or classes it is about. No status, plans, guesses, secrets or personal data. Never pass scope "global" to share an entry; global entries stay on this machine. Correcting an entry is not a capture.',
+    '4. If a capture is refused, report the refusal as it is. Do not push, drop cited files or reword the entry to get it admitted.',
+    '5. If an entry you used proves wrong against the code, kb_feedback it with its id and what the code actually does; if that answers E-KB-HTTP-UNSUPPORTED, tell the user the id and the correction instead. Never flag an entry just because it is incomplete.',
+    "6. Never call kb_promote yourself; trust is raised by review. This does not change any promotions your task's own instructions ask you to list.",
+    'More detail and error help: the /fleet-kb:kb skill.',
+  ];
+  const fwd = (p) => p.replace(/\\/g, '/');
+  const RULES_RE = (n) => new RegExp(`^${n}\\. `, 'm');
+
+  // A data dir whose server.json carries the pid of a running process (this one).
+  function serverData(name, fields) {
+    const data = mkdir(name);
+    fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ pid: process.pid, port: 1, version: 'v0.5.0', ...fields }));
+    return data;
+  }
+  const withField = () => serverData('data-with-field', { kb_repo_folder: true });
+  const parentContext = (cwd, data = withField(), extra = {}) =>
+    contextOf(runHook(JSON.stringify({ cwd }), { env: cleanEnv({ APRA_FLEET_DATA_DIR: data, ...extra }) }).stdout);
+
+  test('inside a repository, a subfolder or a worktree the note equals the 0.1.1 text apart from the header versions', () => {
+    const scopeLine = (repository, folder) =>
+      `KB scope for this session: ${repository} (repository folder ${fwd(folder)}). It is fixed for the session: cd does not change it.`;
+    const cases = [
+      [dirs.repo, 'example.invalid/acme/widgets', dirs.repo],
+      [dirs.repoSub, 'example.invalid/acme/widgets', fs.realpathSync.native(dirs.repo)],
+      [dirs.wtLinked, 'example.invalid/acme/wt', dirs.wtLinked],
+    ];
+    for (const [cwd, repository, folder] of cases) {
+      const expected = [HEADER_LINE(), scopeLine(repository, folder), ...RULES_0_1_1].join('\n');
+      assert.equal(parentContext(cwd), expected, cwd);
+      assert.equal(parentContext(cwd, path.join(tmp, 'fleet-data')), expected, `${cwd} without server.json`);
+    }
+  });
+
+  test('a parent folder gets the list, lines a to d and the rules, under MAX_PARENT_CHARS', () => {
+    assert.equal(MAX_PARENT_CHARS, 5000);
+    const ctx = parentContext(dirs.parent);
+    assert.ok(ctx.length < MAX_PARENT_CHARS, `${ctx.length} chars`);
+    assert.ok(ctx.startsWith(HEADER_LINE()));
+    assert.ok(ctx.includes(`KB scope: this folder (${fwd(dirs.parent)}) has no KB or code index of its own; it holds the repositories listed below. A kb_* or code_* call here works only with repo_folder.`));
+    assert.match(ctx, /^a\. Pass repo_folder on every kb_query, kb_context, kb_session_prime, kb_capture, kb_feedback and code_\* call: the folder, relative to this one, of the checkout you are working in\./m);
+    assert.match(ctx, /^b\. Recall per repository \(this replaces "once" in rule 2\): /m);
+    assert.match(ctx, /^c\. Capture each lesson in the one repository whose files prove it, with source_files relative to that repository\./m);
+    assert.match(ctx, /^d\. Use code_\* only in repositories the work touches\./m);
+    assert.match(ctx, /^Repositories here \(folder: repository\):\n- alpha: example\.invalid\/acme\/alpha \(\+1 more checkouts\)\n- beta: example\.invalid\/acme\/beta$/m);
+    assert.doesNotMatch(ctx, /alpha-topic/);
+    assert.doesNotMatch(ctx, /More repositories are not listed/);
+    assert.doesNotMatch(ctx, /load the tool first/); // the running server said it takes repo_folder
+    for (const n of [1, 2, 3, 4, 5, 6]) assert.match(ctx, RULES_RE(n));
+    assert.ok(ctx.indexOf('d. Use code_*') < ctx.indexOf('\n1. If your prompt'));
+  });
+
+  test('a parent that is an origin-less repository, or a subfolder of one, gets the same', () => {
+    for (const [cwd, folder, line] of [
+      [dirs.parentNoOrigin, 'gamma', '- gamma: example.invalid/acme/gamma'],
+      [dirs.parentNoOriginSub, 'delta', '- delta: example.invalid/acme/delta'],
+    ]) {
+      const ctx = parentContext(cwd);
+      assert.ok(ctx.includes(`KB scope: this folder (${fwd(cwd)}) has no KB or code index of its own`), folder);
+      assert.ok(ctx.split('\n').includes(line), folder);
+      assert.match(ctx, /^d\. Use code_\* /m);
+      assert.match(ctx, RULES_RE(6));
+      assert.ok(ctx.length < MAX_PARENT_CHARS);
+    }
+  });
+
+  test('a folder with nothing listed gets one line that names repo_folder', () => {
+    const ctx = parentContext(dirs.plain);
+    assert.equal(ctx.split('\n').length, 1);
+    assert.match(ctx, /no KB here/);
+    assert.match(ctx, /Pass repo_folder if the work is in a git repository deeper below; otherwise skip kb_\* and code_\* calls/);
+    assert.doesNotMatch(ctx, /^[1-6a-d]\. /m);
+    // An origin-less repository with nothing below it keeps today's text.
+    assert.match(parentContext(dirs.noOrigin), /^KB scope: none\. The repository at .* has no origin remote/);
+  });
+
+  test('a running server without kb_repo_folder: the update line, no list and no rules; no server.json: the list and the "load the tool first" line', () => {
+    const old = serverData('data-no-field', {});
+    for (const cwd of [dirs.parent, dirs.parentNoOrigin, dirs.plain]) {
+      const ctx = parentContext(cwd, old);
+      assert.equal(ctx.split('\n').length, 1, cwd);
+      assert.match(ctx, /cannot choose a repository per call/);
+      assert.match(ctx, /skip kb_\* and code_\* calls/);
+      assert.match(ctx, /tell them to update and restart apra-fleet/);
+      assert.doesNotMatch(ctx, /alpha|Repositories here|^[1-6]\. /m);
+    }
+    const none = parentContext(dirs.parent, path.join(tmp, 'fleet-data'));
+    assert.ok(none.split('\n').includes("If kb_query's loaded schema has no repo_folder input, skip kb_* and code_* calls; load the tool first, its name alone does not show its inputs."));
+    assert.match(none, /^- alpha: /m);
+    assert.match(none, RULES_RE(6));
+    // A server.json left behind by a stopped server is not proof of anything.
+    const stale = mkdir('data-stale-field');
+    fs.writeFileSync(path.join(stale, 'server.json'), JSON.stringify({ pid: deadPid(), version: 'v0.5.0' }));
+    assert.match(parentContext(dirs.parent, stale), /load the tool first/);
+  });
+
+  test('the built-in copy prints the list and lines a to d but not rules 1 to 6', () => {
+    const builtinRoot = path.join(builtinPluginsDir(fakeHome), 'fleet-kb');
+    const text = contextOf(build({ cwd: dirs.parent }, cleanEnv({ APRA_FLEET_DATA_DIR: withField() }), { pluginRoot: builtinRoot }));
+    assert.match(text, /^- alpha: example\.invalid\/acme\/alpha \(\+1 more checkouts\)$/m);
+    assert.match(text, /^a\. Pass repo_folder /m);
+    assert.match(text, /^d\. Use code_\* /m);
+    for (const n of [1, 2, 3, 4, 5, 6]) assert.doesNotMatch(text, RULES_RE(n));
+    const scopeOnly = parentContext(dirs.parent, withField(), { FLEET_KB_HOOK: 'scope-only' });
+    assert.match(scopeOnly, /^d\. Use code_\* /m);
+    assert.doesNotMatch(scopeOnly, RULES_RE(1));
+  });
+
+  test('40 long repository names keep the list under MAX_LIST_CHARS and add the last line', () => {
+    assert.equal(MAX_LIST_CHARS, 1200);
+    const repositories = Array.from({ length: 40 }, (_, i) => ({
+      folder: `checkout-${String(i).padStart(2, '0')}-${'f'.repeat(70)}`,
+      repository: `example.invalid/acme/${'r'.repeat(60)}-${i}`,
+      otherCheckouts: 0,
+    }));
+    const text = renderContext({ kind: 'parent', folder: '/work', repositories, truncated: false });
+    const lines = text.split('\n');
+    const start = lines.indexOf('Repositories here (folder: repository):') + 1;
+    const end = lines.indexOf('More repositories are not listed; any repository folder here works.');
+    assert.ok(start > 0 && end > start, 'the list ends with the cut line');
+    assert.ok(lines.slice(start, end + 1).join('\n').length <= MAX_LIST_CHARS);
+    assert.ok(end - start < 40, 'some repositories were left out');
+    assert.ok(text.length < MAX_PARENT_CHARS, `${text.length} chars`);
+    assert.match(text, RULES_RE(6));
+  });
+
+  test('Antigravity format: the parent note names no client', () => {
+    const out = build({ cwd: dirs.parent }, cleanEnv({ APRA_FLEET_DATA_DIR: withField() }), {}, 'agy');
+    const text = JSON.parse(out).injectSteps[0].systemMessage.systemMessage;
+    assert.match(text, /^- alpha: example\.invalid\/acme\/alpha/m);
+    assert.match(text, /^a\. Pass repo_folder /m);
+    assert.doesNotMatch(text, /claude/i);
+    assert.doesNotMatch(text, /^[1-6]\. /m);
   });
 });
