@@ -36,6 +36,8 @@ The note's wording depends on the `kb_repo_folder` field in the running server's
 | running server, field absent, nothing listed | the pre-existing text |
 | unreadable, or left by a stopped server | full note plus a line to check `kb_query`'s schema for `repo_folder` |
 
+Rows 1 and 4 apply when a repository is listed or the scan was cut; otherwise a folder in no repository gets one line naming `repo_folder`, and a repository without an origin keeps the no-remote text.
+
 **Ordering constraint.** Servers without the field get the update line, so the server change
 that writes `kb_repo_folder` must ship before or together with this plugin version. Shipping
 the plugin alone tells users of every released server to update to a version that does not yet
@@ -57,8 +59,9 @@ The hook reads files in directories it does not control and injects text into mo
   continuations). Included config files are not followed.
 - Remote names pass through the normaliser, which percent-encodes anything outside printable
   ASCII and is checked against `/^[!-~]+$/`, so an escaped newline in a URL cannot inject a
-  line into the context. A raw origin URL is never printed. Folder paths are shown with
-  control characters replaced; the no-remote text without the update sentence keeps the raw path.
+  line into the context. A raw origin URL is never printed. Folder paths in the parent-folder
+  note are shown with control characters replaced; the scope line of a repository with an
+  origin, and the no-remote text without the update sentence, keep the raw path.
 - `insteadOf` rewrites are not applied: the list shows the pre-rewrite name; calls are
   unaffected because they use the folder.
 - The parent-folder note has a larger character cap (5,000) than the standard note (2,200).

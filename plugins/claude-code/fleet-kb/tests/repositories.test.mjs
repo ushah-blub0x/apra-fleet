@@ -289,7 +289,10 @@ test('stops at maxEntries and says truncated', () => {
 test('100 checkouts are all read with the default limits, truncated false; budgetMs 0 stops at once and says truncated', () => {
   const parent = scratch();
   const template = path.join(scratch(), 'template');
-  makeRepo(template);
+  // --template= keeps the sample hook files out of the template, so each of the 100 copies is small.
+  fs.mkdirSync(template, { recursive: true });
+  git(template, ['init', '-q', '--template=', '.']);
+  git(template, ['commit', '-q', '--allow-empty', '-m', 'init']);
   const configFile = path.join(template, '.git', 'config');
   const baseConfig = fs.readFileSync(configFile, 'utf8');
   for (let i = 0; i < 100; i++) {

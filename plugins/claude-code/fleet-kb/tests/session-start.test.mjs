@@ -1176,7 +1176,7 @@ describe('parent folder note, end to end', () => {
   test('a parent folder with 100 checkouts finishes in under 3 s and lists them all', () => {
     const parent = mkdir('e2e-hundred');
     const template = mkdir('e2e-template');
-    git(template, ['init', '-q', '.']);
+    git(template, ['init', '-q', '--template=', '.']);
     const base = fs.readFileSync(path.join(template, '.git', 'config'), 'utf8');
     for (let i = 0; i < 100; i++) {
       const folder = path.join(parent, `r${String(i).padStart(3, '0')}`);
