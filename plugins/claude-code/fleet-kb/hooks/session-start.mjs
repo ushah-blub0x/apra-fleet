@@ -211,6 +211,107 @@ export function resolveScope(dir, git) {
 }
 
 // ---------------------------------------------------------------------------
+// Repositories directly below a folder. Files only, no git call: one git call
+// per checkout for dozens of checkouts would not fit the hook's 10 s limit.
+// ---------------------------------------------------------------------------
+export const MAX_FOLDER_NAME = 100;
+// C0/C1 controls, DEL, and the Unicode line and paragraph separators.
+const UNSAFE_NAME = /[\u0000-\u001f\u007f-\u009f  ]/;
+
+function isSafeName(name) {
+  return name.length > 0 && name.length <= MAX_FOLDER_NAME && !UNSAFE_NAME.test(name);
+}
+
+/** `url` of [remote "origin"] in a git config text (the last one wins, as in git), or undefined. */
+function originUrlOf(configText) {
+  let inOrigin = false;
+  let url;
+  for (const raw of configText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) {
+      inOrigin = /^\[\s*remote\s+"origin"\s*\]/i.test(line);
+      continue;
+    }
+    if (!inOrigin) continue;
+    const m = /^url\s*=\s*(.*)$/i.exec(line);
+    if (m) url = m[1].trim().replace(/^"(.*)"$/, '$1');
+  }
+  return url;
+}
+
+function readSmall(file) {
+  return fs.readFileSync(file, 'utf8');
+}
+
+/**
+ * Where a checkout keeps its config: {configFile, main}. A .git folder is a main
+ * checkout. A .git file points to a git dir (gitdir:), whose commondir, when
+ * present, is the main repository's git dir; that is a linked worktree.
+ */
+function checkoutConfig(child) {
+  const dotGit = path.join(child, '.git');
+  const st = fs.lstatSync(dotGit);
+  if (st.isSymbolicLink()) return undefined;
+  if (st.isDirectory()) return { configFile: path.join(dotGit, 'config'), main: true };
+  if (!st.isFile()) return undefined;
+  const pointer = /^gitdir:\s*(.+)$/m.exec(readSmall(dotGit));
+  if (!pointer) return undefined;
+  const gitDir = path.resolve(child, pointer[1].trim());
+  let commonDir = gitDir;
+  try {
+    commonDir = path.resolve(gitDir, readSmall(path.join(gitDir, 'commondir')).trim());
+  } catch { /* no commondir: the git dir holds the config itself */ }
+  return { configFile: path.join(commonDir, 'config'), main: false };
+}
+
+/**
+ * The repositories directly below `dir`, read from files only.
+ * Returns {repositories: [{folder, repository, otherCheckouts}], truncated}.
+ * `repository` is the normalised host/path, or undefined when the origin is not a
+ * network URL (git may rewrite it, and fleet asks git); a raw URL is never returned.
+ * One entry per repository: a main checkout is preferred over a worktree, then
+ * alphabetical order. Links, junctions, unsafe names and unreadable entries are
+ * skipped. Stops after `maxEntries` entries or `budgetMs`, and says truncated.
+ */
+export function findRepositories(dir, { maxEntries = 500, budgetMs = 1000 } = {}) {
+  const started = Date.now();
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  } catch {
+    return { repositories: [], truncated: false };
+  }
+
+  const groups = new Map();
+  let truncated = false;
+  let examined = 0;
+  for (const entry of entries) {
+    if (examined >= maxEntries || Date.now() - started >= budgetMs) { truncated = true; break; }
+    examined++;
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeName(entry.name)) continue;
+    try {
+      const where = checkoutConfig(path.join(dir, entry.name));
+      if (!where) continue;
+      const url = originUrlOf(readSmall(where.configFile));
+      if (!url) continue;
+      const repository = normaliseRepositoryRemote(url);
+      const key = repository ?? `folder:${entry.name}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push({ folder: entry.name, repository, main: where.main });
+    } catch { /* unreadable entry: skip it */ }
+  }
+
+  const repositories = [];
+  for (const checkouts of groups.values()) {
+    checkouts.sort((a, b) => (a.main === b.main ? (a.folder < b.folder ? -1 : 1) : a.main ? -1 : 1));
+    const [first] = checkouts;
+    repositories.push({ folder: first.folder, repository: first.repository, otherCheckouts: checkouts.length - 1 });
+  }
+  repositories.sort((a, b) => (a.folder < b.folder ? -1 : a.folder > b.folder ? 1 : 0));
+  return { repositories, truncated };
+}
+
+// ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
 const HEADER = `[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+] apra-fleet knowledge bank (kb_* tools). Ignore this block if this session has no mcp__apra-fleet__kb_* tools.`;

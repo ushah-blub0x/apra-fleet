@@ -7,3 +7,4 @@
  */
 import '../plugins/claude-code/fleet-kb/tests/session-start.test.mjs';
 import '../plugins/claude-code/fleet-kb/tests/sync-fingerprint.test.mjs';
+import '../plugins/claude-code/fleet-kb/tests/repositories.test.mjs';
