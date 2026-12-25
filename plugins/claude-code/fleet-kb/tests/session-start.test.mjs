@@ -1259,3 +1259,26 @@ describe('parent folder note, end to end', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// The skill's error table: the codes a parent-folder session meets name repo_folder.
+// ---------------------------------------------------------------------------
+describe('skill error rows for a parent folder', () => {
+  const skill = fs.readFileSync(path.join(PLUGIN, 'skills', 'kb', 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+  const rowOf = (code) => {
+    const row = skill.split('\n').find((line) => line.startsWith('|') && line.includes(`\`${code}\``));
+    assert.ok(row, `no table row for ${code}`);
+    return row;
+  };
+
+  for (const code of ['E-SELF-NOT-A-REPO', 'E-SELF-NO-REMOTE', 'E-REPO-FOLDER-INVALID', 'E-REPO-FOLDER-UNSUPPORTED']) {
+    test(`the ${code} row names repo_folder`, () => {
+      assert.match(rowOf(code), /repo_folder/);
+    });
+  }
+
+  test('the scope section no longer says no kb_* tool takes a repository argument', () => {
+    assert.doesNotMatch(skill, /No kb_\* tool takes a repository or path argument/);
+    assert.match(skill, /capture in the one repository whose files prove the lesson/);
+  });
+});

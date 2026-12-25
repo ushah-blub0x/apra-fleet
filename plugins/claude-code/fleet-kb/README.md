@@ -31,10 +31,14 @@ out by failing. This plugin adds:
    call, the folder of the checkout being worked in relative to the opened folder, to recall once
    per repository and to capture in the one repository whose files prove the lesson. What it
    says depends on the running server (`kb_repo_folder` in `server.json`): with the field, the
-   note above; with a running server that lacks it, one line saying to skip kb_* and code_*
-   calls and to update and restart apra-fleet; with no readable `server.json`, the note plus a
+   note above; with a running server that lacks it and at least one repository listed, one line
+   saying to skip kb_* and code_* calls and to update and restart apra-fleet (a folder with
+   nothing listed keeps the text it always had); with no readable `server.json`, the note plus a
    line to check `kb_query`'s schema for `repo_folder` first. A folder in no repository with
-   nothing listed below gets one line that names `repo_folder`. Links, junctions and names with
+   nothing listed below gets one line that names `repo_folder`. When the scan was cut and
+   nothing was listed, the note says repositories are not listed, never that there are none.
+   An origin that comes from an included config file is not found, and a checkout whose origin
+   may be a git alias (`gh:owner/name`, or a URL with `::`) is listed without a repository name. Links, junctions and names with
    control characters or over 100 characters are skipped, and a raw origin URL is never printed.
 4. **A SubagentStart hook.** The same script runs when a subagent starts. In a parent folder it
    prints the parent-folder note without the six rules (or the update line); in every other case
@@ -68,7 +72,8 @@ also give the rules to every client, not only Claude Code:
    installed.
 4. For the Antigravity CLI, `apra-fleet install --llm agy` runs this hook as a SessionStart hook
    (`node <script> --format=agy`), which prints the scope line only, as an `injectSteps` system
-   message.
+   message. In a parent folder that is the parent-folder note (the repository list and lines a to d,
+   without the six rules), built the same way.
 
 ## Requirements
 
@@ -108,8 +113,8 @@ The hook reproduces apra-fleet's rule (unchanged since 0.4.6) for an interactive
 |---|---|---|
 | 1 | Inside a git repository with an `origin` remote (a subfolder is fine) | `KB scope for this session: <host/path>`, the origin with scheme, credentials, port and `.git` removed, exactly as fleet sends it to a remote KB provider |
 | 2 | Inside a repository whose `origin` is a local path | scope is the repository; a remote KB provider gets no repository identity for it |
-| 3 | In no git repository | `KB scope: none`, kb_* calls will fail with `E-SELF-NOT-A-REPO`; open Claude Code inside the repository (one session per repository) |
-| 4 | In a repository with no `origin` | `KB scope: none`, kb_* calls will fail with `E-SELF-NO-REMOTE` |
+| 3 | In no git repository | `KB scope: none`, kb_* calls will fail with `E-SELF-NOT-A-REPO`; open Claude Code inside the repository (one session per repository). If repositories sit directly below the folder, the parent-folder note (a kb_* call there passes `repo_folder`) replaces this line |
+| 4 | In a repository with no `origin` | `KB scope: none`, kb_* calls will fail with `E-SELF-NO-REMOTE`; code tools still work. If repositories sit directly below it, the parent-folder note replaces this line: a kb_* call passes `repo_folder`, and a code_* call without it uses this outer repository |
 
 The rules are left out in cases 3 and 4, since they could only lead to failing calls. Fleet scopes
 by the folders Claude Code offers it; if you add more directories to a session, fleet uses the first
@@ -146,6 +151,9 @@ local policy in `CLAUDE.md` (who to ask, which repositories are accepted, data r
    with a 1.5 s timeout, checks that the fleet data folder exists, reads the fleet server's
    `server.json` there for its version and checks that its recorded process runs, and reads
    `enabledPlugins` from Claude Code's user `settings.json` (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
+   In a parent folder it also reads, for each child folder, the `.git` file, `commondir` and
+   `config` (only regular files of at most 1 MB, never a FIFO or device) and checks that `HEAD`
+   exists, with no git call; only the normalised `host/path` of an origin is ever printed.
 2. **No tokens.** It never reads the fleet KB config, the secret store or any credential file, and
    never prints a raw remote URL: only the normalised `host/path`, which carries no credentials.
 3. **Never blocks.** On any failure (git missing or slow, bad input, no fleet on this machine) it

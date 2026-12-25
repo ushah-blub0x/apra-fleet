@@ -292,8 +292,9 @@ plus a line to check `kb_query`'s schema for `repo_folder`. Because servers
 without the field get the update line, the server change that adds
 `kb_repo_folder` must ship before or with this plugin version. Checkouts are
 grouped by normalised origin, and a main checkout is preferred over a
-worktree; a repository whose origin is not a network URL is keyed by folder
-name, so its worktrees are currently listed as separate entries.
+worktree; a repository whose origin gives no name (a local path, or a possible
+git alias) is grouped by its common git folder, so a repository and its
+worktrees are one line.
 
 fleet-kb was first published as an interim copy in the public Apra Labs plugin
 marketplace (`fleet-kb@apra`). Claude Code loads only one plugin of a given
