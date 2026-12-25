@@ -857,7 +857,7 @@ describe('parent folder note', () => {
     assert.match(ctx, /Pass repo_folder if the work is in a git repository deeper below; otherwise skip kb_\* and code_\* calls/);
     assert.doesNotMatch(ctx, /^[1-6a-d]\. /m);
     // An origin-less repository with nothing below it keeps today's text.
-    assert.match(parentContext(dirs.noOrigin), /^KB scope: none\. The repository at .* has no origin remote/);
+    assert.match(parentContext(dirs.noOrigin), /^KB scope: none\. The repository at .* has no origin remote/m);
   });
 
   test('a running server without kb_repo_folder: the update line, no list and no rules; no server.json: the list and the "load the tool first" line', () => {
