@@ -1,9 +1,20 @@
 {
-  "description": "fleet-kb: at session start (and after resume, clear and compaction) tell the session its apra-fleet KB scope and the KB usage rules.",
+  "description": "fleet-kb: at session start (and after resume, clear and compaction) tell the session its apra-fleet KB scope and the KB usage rules; tell a subagent started in a folder that holds several repositories how to pick one per call.",
   "hooks": {
     "SessionStart": [
       {
         "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
         "hooks": [
           {
             "type": "command",

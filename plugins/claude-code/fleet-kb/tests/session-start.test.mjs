@@ -503,6 +503,17 @@ describe('packaging', () => {
     assert.equal(entry.hooks[0].command, 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs"');
   });
 
+  test('hooks.json runs the same script, with timeout 10, on SessionStart and on SubagentStart', () => {
+    const hooks = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'hooks', 'hooks.json'), 'utf8'));
+    for (const event of ['SessionStart', 'SubagentStart']) {
+      const [entry] = hooks.hooks[event];
+      assert.equal(entry.hooks[0].type, 'command', event);
+      assert.equal(entry.hooks[0].command, 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs"', event);
+      assert.equal(entry.hooks[0].timeout, 10, event);
+    }
+    assert.equal(hooks.hooks.SessionStart[0].matcher, 'startup|resume|clear|compact');
+  });
+
   test('hookMode reads the opt-out variables', () => {
     assert.equal(hookMode({}), 'full');
     assert.equal(hookMode({ FLEET_KB_HOOK: 'no' }), 'off');
@@ -908,6 +919,67 @@ describe('parent folder note', () => {
     assert.ok(end - start < 40, 'some repositories were left out');
     assert.ok(text.length < MAX_PARENT_CHARS, `${text.length} chars`);
     assert.match(text, RULES_RE(6));
+  });
+
+  describe('SubagentStart', () => {
+    const subagent = (cwd, { data = withField(), extra = {}, stdin = {} } = {}) =>
+      runHook(JSON.stringify({ cwd, hook_event_name: 'SubagentStart', ...stdin }), { env: cleanEnv({ APRA_FLEET_DATA_DIR: data, ...extra }) });
+
+    test('SubagentStart in a parent folder prints the list and lines a to d; inside a repository it prints nothing', () => {
+      const r = subagent(dirs.parent);
+      assert.equal(r.status, 0);
+      const parsed = JSON.parse(r.stdout);
+      assert.equal(parsed.hookSpecificOutput.hookEventName, 'SubagentStart');
+      const ctx = parsed.hookSpecificOutput.additionalContext;
+      assert.match(ctx, /^- alpha: example\.invalid\/acme\/alpha \(\+1 more checkouts\)$/m);
+      assert.match(ctx, /^a\. Pass repo_folder /m);
+      assert.match(ctx, /^d\. Use code_\* /m);
+      for (const n of [1, 2, 3, 4, 5, 6]) assert.doesNotMatch(ctx, RULES_RE(n));
+      for (const cwd of [dirs.repo, dirs.repoSub, dirs.wtLinked, dirs.plain, dirs.noOrigin, dirs.outerChild]) {
+        const quiet = subagent(cwd);
+        assert.equal(quiet.status, 0, cwd);
+        assert.equal(quiet.stdout, '', cwd);
+      }
+    });
+
+    test('claude -p gets nothing unless FLEET_KB_HEADLESS=on, for both hook events', () => {
+      for (const event of ['SessionStart', 'SubagentStart']) {
+        const run = (extra) => runHook(JSON.stringify({ cwd: dirs.parent, hook_event_name: event }), { env: cleanEnv({ APRA_FLEET_DATA_DIR: withField(), ...extra }) });
+        const silent = run({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' });
+        assert.equal(silent.status, 0, event);
+        assert.equal(silent.stdout, '', event);
+        const forced = JSON.parse(run({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli', FLEET_KB_HEADLESS: 'on' }).stdout);
+        assert.equal(forced.hookSpecificOutput.hookEventName, event);
+        assert.match(forced.hookSpecificOutput.additionalContext, /^- alpha: /m);
+      }
+    });
+
+    test('a running server without kb_repo_folder gives a subagent the update line only', () => {
+      const r = subagent(dirs.parent, { data: serverData('data-subagent-old', {}) });
+      const ctx = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+      assert.equal(ctx.split('\n').length, 1);
+      assert.match(ctx, /cannot choose a repository per call/);
+      assert.doesNotMatch(ctx, /Repositories here|^[1-6a-d]\. /m);
+      assert.equal(subagent(dirs.plain, { data: serverData('data-subagent-old2', {}) }).stdout, '');
+    });
+
+    test('with the built-in copy active, the marketplace copy prints nothing for SubagentStart, as for SessionStart', () => {
+      const home = mkdir('home-subagent');
+      const dir = builtinPluginsDir(home);
+      fs.mkdirSync(path.join(dir, 'fleet-kb', '.claude-plugin'), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'fleet-kb', '.claude-plugin', 'plugin.json'), '{"name":"fleet-kb"}');
+      fs.writeFileSync(path.join(dir, '.claude-plugin', 'marketplace.json'), JSON.stringify({ name: 'apra-fleet-local', plugins: [{ name: 'fleet-kb', source: './fleet-kb' }] }));
+      fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+      fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { [BUILTIN_ID]: true } }));
+      const interim = path.join(tmp, 'claude', 'plugins', 'cache', 'apra', 'fleet-kb', '0.1.0');
+      const env = cleanEnv({ APRA_FLEET_DATA_DIR: withField(), HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: interim });
+      const started = runHook(JSON.stringify({ cwd: dirs.parent, hook_event_name: 'SessionStart' }), { env });
+      assert.equal(contextOf(started.stdout), INTERIM_NOTICE);
+      const sub = runHook(JSON.stringify({ cwd: dirs.parent, hook_event_name: 'SubagentStart' }), { env });
+      assert.equal(sub.status, 0);
+      assert.equal(sub.stdout, '');
+    });
   });
 
   test('Antigravity format: the parent note names no client', () => {

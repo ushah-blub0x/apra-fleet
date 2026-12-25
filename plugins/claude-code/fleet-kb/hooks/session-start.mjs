@@ -8,6 +8,9 @@
 //   2. one line saying the running apra-fleet is older than 0.4.6, so no scope
 //      line and no rules (the version gate);
 //   3. one line saying apra-fleet's built-in copy is active and this one can go.
+// In a folder that holds several repositories (no repository of its own, or one
+// without origin), it lists them and says to pass repo_folder per call; the same
+// script runs on SubagentStart and prints that note, without the rules, there.
 // It prints nothing in a non-interactive session (claude -p, the Agent SDK),
 // which is how apra-fleet dispatches work, unless FLEET_KB_HEADLESS=on.
 //
@@ -670,16 +673,18 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   }
 
   if (skipHeadless(env)) return '';
+  const subagent = input?.hook_event_name === 'SubagentStart';
   const say = (context) => (context
-    ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } })
+    ? JSON.stringify({ hookSpecificOutput: { hookEventName: subagent ? 'SubagentStart' : 'SessionStart', additionalContext: context } })
     : '');
   const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
   const home = deps.home || os.homedir();
   // apra-fleet's own copy is installed and enabled: it says the scope; this copy only says it can go.
   const notice = interimNotice(pluginRoot, home, env);
-  if (notice) return say(notice);
+  if (notice) return subagent ? '' : say(notice);
   const old = fleetTooOld(dataDir);
   if (old) {
+    if (subagent) return '';
     return say(`[fleet-kb] apra-fleet ${old} is running; fleet-kb's KB rules need apra-fleet 0.4.6 or later, so none are added. Upgrade: ${INSTALL_URL}`);
   }
 
@@ -690,7 +695,13 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
   // The server already sends the rules: say only the scope, never the rules twice.
   const effective = mode === 'full' && serverSendsRules(pluginRoot, home) ? 'scope-only' : mode;
-  return say(renderContext(resolveParentScope(dir, resolveScope(dir, git), dataDir), { mode: effective }));
+  const scope = resolveParentScope(dir, resolveScope(dir, git), dataDir);
+  if (subagent) {
+    // A subagent hears only about a parent folder: the note without the rules.
+    const listed = scope.kind === 'parent' || (scope.kind === 'parent-unsupported' && scope.hasRepositories);
+    return listed ? say(renderContext(scope, { mode: 'scope-only' })) : '';
+  }
+  return say(renderContext(scope, { mode: effective }));
 }
 
 /**
