@@ -32,7 +32,8 @@ out by failing. This plugin adds:
    per repository and to capture in the one repository whose files prove the lesson. What it
    says depends on the running server (`kb_repo_folder` in `server.json`): with the field, the
    note above; with a running server that lacks it and at least one repository listed, one line
-   saying to skip kb_* and code_* calls and to update and restart apra-fleet (a folder with
+   saying to skip kb_* and code_* calls and to update and restart apra-fleet
+   (in a repository without origin: the no-remote text plus an update sentence; code tools still work) (a folder with
    nothing listed keeps the text it always had); with no readable `server.json`, the note plus a
    line to check `kb_query`'s schema for `repo_folder` first. A folder in no repository with
    nothing listed below gets one line that names `repo_folder`. When the scan was cut and

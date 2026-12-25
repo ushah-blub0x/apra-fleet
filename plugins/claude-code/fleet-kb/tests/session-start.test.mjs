@@ -1338,6 +1338,17 @@ describe('skill error rows for a parent folder', () => {
     assert.ok(flat.includes("if `kb_query`'s loaded schema has no `repo_folder` input, skip kb_* calls and call code_* without it (it then uses the outer repository); load the tool first, its name alone does not show its inputs."));
   });
 
+  test('scope item 4 applies to every origin-less parent folder, whatever server.json says', () => {
+    const flat = skill.replace(/\s+/g, ' ');
+    assert.ok(flat.includes('inside a repository without an origin: if `kb_query`'));
+    assert.doesNotMatch(flat, /and has no readable/);
+  });
+
+  test('the E-SELF-NO-REMOTE row says to retry once when the origin could not be read', () => {
+    assert.ok(rowOf('E-SELF-NO-REMOTE').includes('If the message says the origin could not be read, retry once.'));
+    assert.match(rowOf('E-SELF-NO-REMOTE'), /Code tools still work/);
+  });
+
   test('the scope section no longer says no kb_* tool takes a repository argument', () => {
     assert.doesNotMatch(skill, /No kb_\* tool takes a repository or path argument/);
     assert.match(skill, /capture in the one repository whose files prove the lesson/);

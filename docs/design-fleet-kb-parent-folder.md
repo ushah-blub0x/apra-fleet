@@ -32,7 +32,7 @@ The note's wording depends on the `kb_repo_folder` field in the running server's
 | `server.json` | Result |
 |---|---|
 | field present | full parent-folder note |
-| running server, field absent, at least one repository listed | one line: skip kb_*/code_* calls, update and restart apra-fleet |
+| running server, field absent, at least one repository listed | one line: skip kb_*/code_* calls, update and restart apra-fleet; for a folder in a repository without an origin: the no-remote text plus the update sentence, and code tools still work |
 | running server, field absent, nothing listed | the pre-existing text |
 | unreadable, or left by a stopped server | full note plus a line to check `kb_query`'s schema for `repo_folder` |
 
@@ -58,7 +58,7 @@ The hook reads files in directories it does not control and injects text into mo
 - Remote names pass through the normaliser, which percent-encodes anything outside printable
   ASCII and is checked against `/^[!-~]+$/`, so an escaped newline in a URL cannot inject a
   line into the context. A raw origin URL is never printed. Folder paths are shown with
-  control characters replaced.
+  control characters replaced; the no-remote text without the update sentence keeps the raw path.
 - `insteadOf` rewrites are not applied: the list shows the pre-rewrite name; calls are
   unaffected because they use the folder.
 - The parent-folder note has a larger character cap (5,000) than the standard note (2,200).

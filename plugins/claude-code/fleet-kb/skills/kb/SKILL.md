@@ -60,8 +60,7 @@ repository:
 4. Whether this fleet takes `repo_folder`: load `kb_query` and look for a `repo_folder` input in
    its schema; do not compare version numbers. A tool's name alone does not show its inputs, so
    load it first. Without that input, skip kb_* and code_* calls from a parent folder. Exception:
-   a parent folder that is itself inside a repository without an origin and has no readable
-   `server.json`: if `kb_query`'s loaded schema has no `repo_folder` input, skip kb_* calls and
+   a parent folder that is itself inside a repository without an origin: if `kb_query`'s loaded schema has no `repo_folder` input, skip kb_* calls and
    call code_* without it (it then uses the outer repository); load the tool first, its name
    alone does not show its inputs.
 5. Otherwise `cd` inside the session does not change the scope. Outside a parent folder, one
@@ -179,7 +178,7 @@ rejected`); treat those the same way.
 | # | Code | Meaning | What to do |
 |---|---|---|---|
 | 1 | `E-SELF-NOT-A-REPO` | The session's folder is in no git repository | In a folder that holds repositories, the call left out `repo_folder`: pass it. If the call passed one, that folder is in no git repository: pass the folder of another repository, or skip the call. Otherwise stop using kb_* here; the user opens the agent CLI inside the repository |
-| 2 | `E-SELF-NO-REMOTE` | The repository has no `origin` remote | In a folder that holds repositories, the call left out `repo_folder`: pass it. If the call passed one, that folder's repository has no origin: pass the folder of another repository, or skip the call. Otherwise stop using kb_* here; tell the user. Code tools still work |
+| 2 | `E-SELF-NO-REMOTE` | The repository has no `origin` remote | In a folder that holds repositories, the call left out `repo_folder`: pass it. If the call passed one, that folder's repository has no origin: pass the folder of another repository, or skip the call. Otherwise stop using kb_* here; tell the user. Code tools still work. If the message says the origin could not be read, retry once. |
 | 3 | `E-SELF-NO-WORKFOLDER` | Fleet could not read the session's folders, or none is on this machine | If the message says asking the client failed, retry once; otherwise tell the user |
 | 4 | `E-SCOPE-KEY-REMOVED` | A call passed `repo`, `repo_path` or `repo_remote_url` | Drop the key; scope comes from the session |
 | 5 | `E-NO-BASIS` | The capture cites no `source_files` | Cite the files that show the claim, or do not capture |
