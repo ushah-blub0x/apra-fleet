@@ -784,7 +784,7 @@ export function resolveParentScope(dir, scope, dataDir) {
   return scope.kind === 'not-a-repo' ? { ...scope, nothingBelow: true } : scope;
 }
 
-const OWN_ROOT =path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const OWN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 /**
  * The hook's stdout for one invocation ('' for nothing). Pure apart from git and

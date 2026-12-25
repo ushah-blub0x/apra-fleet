@@ -1226,7 +1226,18 @@ describe('parent folder note, end to end', () => {
   });
 
   describe('one odd child folder cannot hang the scan or hide the other repositories', () => {
-    const makeFifo = (file) => spawnSync('mkfifo', [file], { windowsHide: true }).status === 0;
+    const NO_MKFIFO_REASON = 'mkfifo is not available on Windows';
+    /** On Windows the test is reported as skipped with the reason (both runners give the test a context with skip(reason)); returns true when skipped. */
+    function skippedOnWindows(t) {
+      if (process.platform !== 'win32') return false;
+      t.skip(NO_MKFIFO_REASON);
+      return true;
+    }
+    /** Creates a real FIFO; a failing mkfifo fails the test. */
+    function makeFifo(file) {
+      const made = spawnSync('mkfifo', [file], { encoding: 'utf8' });
+      assert.equal(made.status, 0, `mkfifo ${file} failed: ${made.error?.message ?? made.stderr}`);
+    }
     /** Runs the real hook on `parent`; the note must name `good`, and the hook must be quick. */
     function listsGoodQuickly(parent) {
       const env = cleanEnv({ APRA_FLEET_DATA_DIR: knowsFolders() });
@@ -1240,17 +1251,18 @@ describe('parent folder note, end to end', () => {
       return ctx;
     }
 
-    test('a FIFO as the config of one child is skipped (where mkfifo exists)', () => {
+    test('a FIFO as the config of one child is skipped', (t) => {
       const parent = mkdir('e2e-fifo-config');
       initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
       initRepo(path.join(parent, 'aaa-fifo'), 'https://example.invalid/acme/fifo.git');
       const config = path.join(parent, 'aaa-fifo', '.git', 'config');
       fs.rmSync(config);
-      if (!makeFifo(config)) return;
+      if (skippedOnWindows(t)) return;
+      makeFifo(config);
       assert.doesNotMatch(listsGoodQuickly(parent), /^- aaa-fifo/m);
     });
 
-    test('a FIFO as the commondir of a linked checkout is skipped (where mkfifo exists)', () => {
+    test('a FIFO as the commondir of a linked checkout is skipped', (t) => {
       const parent = mkdir('e2e-fifo-commondir');
       initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
       const gitDir = mkdir('e2e-fifo-commondir-gitdir');
@@ -1258,7 +1270,8 @@ describe('parent folder note, end to end', () => {
       fs.writeFileSync(path.join(parent, 'aaa-wt', '.git'), `gitdir: ${gitDir}\n`);
       // With a HEAD file the entry passes the HEAD check, so only the safe read of commondir skips it.
       fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n');
-      if (!makeFifo(path.join(gitDir, 'commondir'))) return;
+      if (skippedOnWindows(t)) return;
+      makeFifo(path.join(gitDir, 'commondir'));
       assert.doesNotMatch(listsGoodQuickly(parent), /^- aaa-wt/m);
     });
 
