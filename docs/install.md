@@ -276,6 +276,25 @@ The hook runs with `node`, so fleet-kb is skipped when Node.js is not on PATH.
 Its outcome is its own: a failure never affects the mod or the statusLine. The
 summary shows `Claude KB: fleet-kb installed` or `skipped: <reason>`.
 
+**Parent folders.** A session opened in a folder that holds several
+repositories (the folder is in no git repository, or in one without `origin`)
+gets a note listing the repositories directly below it, so it can pass
+`repo_folder` on every kb_* and code_* call and recall and capture per
+repository. The hook and a SubagentStart hook (same script, which prints the
+note without the rules) build the list from files only, with no git call,
+bounded to 500 entries and 1 s; links, junctions, names with control
+characters or over 100 characters are skipped, and a raw origin URL is never
+printed. The wording depends on the running server's `kb_repo_folder` field in
+`server.json`: present gives the full note; a readable `server.json` without
+it gives a single line telling the user to update and restart apra-fleet
+(and to skip kb_* and code_* calls meanwhile); an unreadable one gives the note
+plus a line to check `kb_query`'s schema for `repo_folder`. Because servers
+without the field get the update line, the server change that adds
+`kb_repo_folder` must ship before or with this plugin version. Checkouts are
+grouped by normalised origin, and a main checkout is preferred over a
+worktree; a repository whose origin is not a network URL is keyed by folder
+name, so its worktrees are currently listed as separate entries.
+
 fleet-kb was first published as an interim copy in the public Apra Labs plugin
 marketplace (`fleet-kb@apra`). Claude Code loads only one plugin of a given
 name, the one enabled first, so a leftover interim copy would keep running

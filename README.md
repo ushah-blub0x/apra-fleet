@@ -140,7 +140,9 @@ script. If the `claude` CLI is missing or too old to install plugins, install
 says why and keeps the statusLine script instead. A statusLine of your own is
 never overwritten. See [docs/install.md](docs/install.md#the-fleet-status-mod-claude-code).
 The same marketplace installs **fleet-kb**, which tells each interactive
-session its KB scope and the KB usage rules, and adds a `/fleet-kb:kb` guide
+session its KB scope and the KB usage rules (in a folder holding several
+repositories, the list of repositories below it, so kb_* and code_* calls can
+pass `repo_folder`), and adds a `/fleet-kb:kb` guide
 ([docs/install.md](docs/install.md#the-fleet-kb-plugin-claude-code)).
 
 **2. Connect your agent.** Load the fleet server in Claude Code with
