@@ -639,6 +639,15 @@ describe('server instructions (sent by apra-fleet to every interactive session)'
     assert.match(text, /the fleet-kb skill/);
   });
 
+  test('server instructions mention repo_folder and stay within 2,000 characters', () => {
+    const text = serverInstructions();
+    assert.match(text, /repo_folder/);
+    assert.ok(text.length <= SERVER_INSTRUCTIONS_MAX, `${text.length} chars`);
+    assert.equal(SERVER_INSTRUCTIONS_MAX, 2000);
+    assert.match(text, /^6. Never call kb_promote/m);
+    assert.doesNotMatch(text, /shortened/);
+  });
+
   test('carry the same rules as the hook: only the instructions file and skill names differ', () => {
     const hook = kbRules();
     const server = kbRules({ instructionsFile: 'X', skill: 'Y' });

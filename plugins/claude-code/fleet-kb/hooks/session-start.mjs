@@ -364,7 +364,7 @@ export const SERVER_INSTRUCTIONS_RULES = kbRules({
 });
 const SERVER_HEAD = [
   `[apra-fleet KB rules v${RULES_VERSION}] For the apra-fleet kb_* tools; ignore if this session has none.`,
-  'KB scope: the git repository (with origin) the session was opened in; cd does not change it. Elsewhere kb_* calls fail (E-SELF-NOT-A-REPO, E-SELF-NO-REMOTE): skip them; never git init or add a remote to fix that.',
+  "KB/code scope: the git repository (with origin) the session was opened in; cd does not change it. Opened above several repos: pass repo_folder, one call per repo. Not in kb_query's schema: skip. Never git init or add a remote.",
 ];
 
 export function serverInstructions(cap = SERVER_INSTRUCTIONS_MAX) {
