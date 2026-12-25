@@ -242,7 +242,22 @@ function originUrlOf(configText) {
   return url;
 }
 
+export const MAX_GIT_FILE_BYTES = 1024 * 1024;
+
+/** True for a path that names a network share (two leading slashes or backslashes). */
+function isNetworkPath(p) {
+  return /^[\\/]{2}/.test(p);
+}
+
+/**
+ * Text of a regular file of at most MAX_GIT_FILE_BYTES, else throws. The check
+ * is a stat (it follows links but never opens the file), so a FIFO, a device or
+ * a link to one cannot block the hook, and a huge file is not read.
+ */
 function readSmall(file) {
+  const st = fs.statSync(file);
+  if (!st.isFile()) throw new Error('not a regular file');
+  if (st.size > MAX_GIT_FILE_BYTES) throw new Error('file too large');
   return fs.readFileSync(file, 'utf8');
 }
 
@@ -258,12 +273,16 @@ function checkoutConfig(child) {
   if (st.isDirectory()) return { configFile: path.join(dotGit, 'config'), main: true };
   if (!st.isFile()) return undefined;
   const pointer = /^gitdir:\s*(.+)$/m.exec(readSmall(dotGit));
-  if (!pointer) return undefined;
+  if (!pointer || isNetworkPath(pointer[1].trim())) return undefined;
   const gitDir = path.resolve(child, pointer[1].trim());
   let commonDir = gitDir;
-  try {
-    commonDir = path.resolve(gitDir, readSmall(path.join(gitDir, 'commondir')).trim());
-  } catch { /* no commondir: the git dir holds the config itself */ }
+  const commonFile = path.join(gitDir, 'commondir');
+  if (fs.existsSync(commonFile)) {
+    // Present but unsafe to read (a FIFO, too large, a network path): skip the entry.
+    const target = readSmall(commonFile).trim();
+    if (isNetworkPath(target)) return undefined;
+    commonDir = path.resolve(gitDir, target);
+  }
   return { configFile: path.join(commonDir, 'config'), main: false };
 }
 
@@ -274,7 +293,7 @@ function checkoutConfig(child) {
  * network URL (git may rewrite it, and fleet asks git); a raw URL is never returned.
  * One entry per repository: a main checkout is preferred over a worktree, then
  * alphabetical order. Links, junctions, unsafe names and unreadable entries are
- * skipped. Stops after `maxEntries` entries or `budgetMs`, and says truncated.
+ * skipped. Stops after `maxEntries` folders or `budgetMs`, and says truncated.
  */
 export function findRepositories(dir, { maxEntries = 500, budgetMs = 1000 } = {}) {
   const started = Date.now();
@@ -289,9 +308,11 @@ export function findRepositories(dir, { maxEntries = 500, budgetMs = 1000 } = {}
   let truncated = false;
   let examined = 0;
   for (const entry of entries) {
+    // Only folders count towards maxEntries: plain files cannot hide a repository.
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (examined >= maxEntries || Date.now() - started >= budgetMs) { truncated = true; break; }
     examined++;
-    if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeName(entry.name)) continue;
+    if (!isSafeName(entry.name)) continue;
     try {
       const where = checkoutConfig(path.join(dir, entry.name));
       if (!where) continue;
@@ -636,6 +657,11 @@ export function resolveParentScope(dir, scope, dataDir) {
   const found = findRepositories(dir);
   const listed = found.repositories.length > 0;
   const support = repoFolderSupport(dataDir);
+  // A cut scan that found nothing is not "no repository here": some may follow.
+  if (!listed && found.truncated) {
+    if (support === 'no') return scope;
+    return { kind: 'parent', folder: dir, repositories: [], truncated: true, loadToolFirst: support === 'unknown' };
+  }
   if (support === 'no' && (listed || scope.kind === 'not-a-repo')) {
     return { kind: 'parent-unsupported', folder: dir, hasRepositories: listed };
   }

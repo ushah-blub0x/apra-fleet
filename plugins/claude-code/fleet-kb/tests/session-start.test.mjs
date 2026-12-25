@@ -1089,4 +1089,85 @@ describe('parent folder note, end to end', () => {
     assert.match(ctx, /More repositories are not listed; any repository folder here works\./);
     assert.ok(ctx.length < MAX_PARENT_CHARS, `${ctx.length} chars`);
   });
+
+  describe('one odd child folder cannot hang the scan or hide the other repositories', () => {
+    const makeFifo = (file) => spawnSync('mkfifo', [file], { windowsHide: true }).status === 0;
+    /** Runs the real hook on `parent`; the note must name `good`, and the hook must be quick. */
+    function listsGoodQuickly(parent) {
+      const env = cleanEnv({ APRA_FLEET_DATA_DIR: knowsFolders() });
+      const started = Date.now();
+      const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify({ cwd: parent }), env, cwd: tmp, encoding: 'utf8', timeout: 20000, windowsHide: true });
+      const elapsed = Date.now() - started;
+      assert.equal(r.status, 0, `status ${r.status} ${r.signal}`);
+      assert.ok(elapsed < 3000, `${elapsed} ms`);
+      const ctx = contextOf(r.stdout);
+      assert.match(ctx, /^- good: example\.invalid\/acme\/good$/m);
+      return ctx;
+    }
+
+    test('a FIFO as the config of one child is skipped (where mkfifo exists)', () => {
+      const parent = mkdir('e2e-fifo-config');
+      initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
+      initRepo(path.join(parent, 'aaa-fifo'), 'https://example.invalid/acme/fifo.git');
+      const config = path.join(parent, 'aaa-fifo', '.git', 'config');
+      fs.rmSync(config);
+      if (!makeFifo(config)) return;
+      assert.doesNotMatch(listsGoodQuickly(parent), /^- aaa-fifo/m);
+    });
+
+    test('a FIFO as the commondir of a linked checkout is skipped (where mkfifo exists)', () => {
+      const parent = mkdir('e2e-fifo-commondir');
+      initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
+      const gitDir = mkdir('e2e-fifo-commondir-gitdir');
+      fs.mkdirSync(path.join(parent, 'aaa-wt'));
+      fs.writeFileSync(path.join(parent, 'aaa-wt', '.git'), `gitdir: ${gitDir}\n`);
+      if (!makeFifo(path.join(gitDir, 'commondir'))) return;
+      assert.doesNotMatch(listsGoodQuickly(parent), /^- aaa-wt/m);
+    });
+
+    test('a config over 1 MB is not read and its checkout is not listed', () => {
+      const parent = mkdir('e2e-big-config');
+      initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
+      initRepo(path.join(parent, 'aaa-big'), 'https://example.invalid/acme/big.git');
+      const config = path.join(parent, 'aaa-big', '.git', 'config');
+      const padding = `# ${'x'.repeat(78)}\n`.repeat(14000);
+      fs.writeFileSync(config, `[remote "origin"]\n\turl = https://example.invalid/acme/big.git\n${padding}`);
+      assert.ok(fs.statSync(config).size > 1024 * 1024);
+      assert.doesNotMatch(listsGoodQuickly(parent), /^- aaa-big|acme\/big/m);
+    });
+
+    test('a gitdir that is a network path is skipped without being followed', () => {
+      const parent = mkdir('e2e-network-gitdir');
+      initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
+      const target = mkdir('e2e-network-target');
+      initRepo(target, 'https://example.invalid/acme/net.git');
+      const realGitDir = path.join(target, '.git');
+      // Two leading slashes name a network share. On Windows the local admin share reaches the same
+      // folder; elsewhere a double slash resolves to the same folder, so only the rule can skip it.
+      const drive = /^([A-Za-z]):[\\/](.*)$/.exec(realGitDir);
+      const networkPath = drive ? `\\\\localhost\\${drive[1]}$\\${drive[2]}` : `/${realGitDir}`;
+      fs.mkdirSync(path.join(parent, 'aaa-net'));
+      fs.writeFileSync(path.join(parent, 'aaa-net', '.git'), `gitdir: ${networkPath}\n`);
+      assert.doesNotMatch(listsGoodQuickly(parent), /^- aaa-net|acme\/net/m);
+    });
+
+    test('501 plain files and a plain folder before a repository do not hide it', () => {
+      const parent = mkdir('e2e-many-files');
+      for (let i = 0; i < 501; i++) fs.writeFileSync(path.join(parent, `file-${String(i).padStart(3, '0')}.txt`), 'x');
+      fs.mkdirSync(path.join(parent, 'a-plain'));
+      initRepo(path.join(parent, 'good'), 'https://example.invalid/acme/good.git');
+      assert.doesNotMatch(listsGoodQuickly(parent), /More repositories are not listed/);
+    });
+
+    test('a cut scan that lists nothing says repositories are not listed, never that there is none', () => {
+      const parent = mkdir('e2e-cut-nothing');
+      for (let i = 0; i < 501; i++) fs.mkdirSync(path.join(parent, `plain-${String(i).padStart(3, '0')}`));
+      const r = hook(parent);
+      assert.equal(r.status, 0);
+      const ctx = contextOf(r.stdout);
+      assert.match(ctx, /^Repositories here \(folder: repository[^\n]*\):\nMore repositories are not listed; any repository folder here works\.$/m);
+      assert.match(ctx, /^d\. Use code_\* /m);
+      assert.doesNotMatch(ctx, /no KB here|not a git repository/);
+    });
+  });
 });
