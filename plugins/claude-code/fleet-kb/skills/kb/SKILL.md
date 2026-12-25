@@ -40,7 +40,8 @@ fleet-kb@apra` in their terminal). The session-start note says the same. Never r
 ## Scope: which KB a call uses
 
 No kb_* tool takes a repository or path argument. Passing `repo`, `repo_path` or
-`repo_remote_url` is refused with `E-SCOPE-KEY-REMOVED`. Fleet decides the scope from the session:
+`repo_remote_url` is refused with `E-SCOPE-KEY-REMOVED`. Fleet decides the scope from the session,
+except in a parent folder (item 3), where `repo_folder` names the repository:
 
 1. An interactive session is scoped to the folder the agent CLI was opened in: the git repository
    that folder sits in, at its top level, which must have an `origin` remote. A subfolder of a
@@ -48,13 +49,23 @@ No kb_* tool takes a repository or path argument. Passing `repo`, `repo_path` or
 2. A folder that is in no git repository fails every kb_* call with `E-SELF-NOT-A-REPO`. A
    repository without `origin` fails with `E-SELF-NO-REMOTE`. A parent folder that is itself
    inside a repository is scoped, without any error, to that outer repository.
-3. `cd` inside the session does not change the scope. One session serves one repository; to work
-   on several, open one session per repository (in Claude Code, `claude agents` manages your
-   sessions from one view).
-4. Over a remote HTTP KB provider, fleet sends the repository as its normalised origin
+3. A session opened in a folder that holds several repositories, or in a repository without an
+   `origin` that holds repositories below it, has no KB of its own. Each `kb_query`, `kb_context`,
+   `kb_session_prime`, `kb_capture`, `kb_feedback` and `code_*` call names its repository with
+   `repo_folder`: the folder of that checkout, relative to the session folder. Other paths in the
+   call (`files`, `source_files`, `file_path`) are relative to that repository. You choose the
+   folder from the repositories the session note lists, or by looking at the folder; never ask the
+   user to name or add one. Repositories added to the session later work too.
+4. Whether this fleet takes `repo_folder`: load `kb_query` and look for a `repo_folder` input in
+   its schema; do not compare version numbers. A tool's name alone does not show its inputs, so
+   load it first. Without that input, skip kb_* and code_* calls from a parent folder.
+5. Otherwise `cd` inside the session does not change the scope. Outside a parent folder, one
+   session serves one repository; to work on several, open one session per repository (in Claude
+   Code, `claude agents` manages your sessions from one view).
+6. Over a remote HTTP KB provider, fleet sends the repository as its normalised origin
    (`host/path`, no credentials), plus the current commit and branch. Reads are usually limited to
    that repository by the provider.
-5. Sessions that fleet dispatches to members (`execute_prompt`) are scoped to the member's work
+7. Sessions that fleet dispatches to members (`execute_prompt`) are scoped to the member's work
    folder and read differently: an INFERRED read there returns only that member's own captures.
 
 Never "fix" a scope error by running `git init` or adding a remote. Tell the user.
@@ -76,11 +87,14 @@ Never "fix" a scope error by running `git init` or adding a remote. Tell the use
    wording also ranks well only when `kb_capabilities` (where this session has it) answers
    `semantic: true`; if the field is absent or false, the KB ranks by keywords. Either way it is
    one query with limit 5.
-8. Never put a secret, token, credential or personal data in a `kb_query` (or any kb_* argument):
+8. From a parent folder, recall per repository: `kb_query` each repository once, when the work
+   first touches it, one call per repository, each with its own `repo_folder`. Leave out
+   repositories the work does not touch.
+9. Never put a secret, token, credential or personal data in a `kb_query` (or any kb_* argument):
    query text can be written to the fleet server's log and sent to a remote KB provider.
-9. `kb_context {files}` says which of the given files have a fresh, stale or missing summary
-   (default tiers CONFIRMED and INFERRED). Useful before re-reading large files, not for recall.
-10. `kb_session_prime` takes no task text, so it cannot rank by what you are doing; prefer
+10. `kb_context {files}` says which of the given files have a fresh, stale or missing summary
+    (default tiers CONFIRMED and INFERRED). Useful before re-reading large files, not for recall.
+11. `kb_session_prime` takes no task text, so it cannot rank by what you are doing; prefer
     `kb_query` for recall. Call it without `hint_symbols` unless this repository already has a
     ready code index (`code_status` reports readiness `ready`); never start or wait for indexing
     in order to prime. If its answer carries an `embedding_warning`, that is information only (a
@@ -172,6 +186,8 @@ rejected`); treat those the same way.
 | 12 | `E-KB-HTTP-PROJECT-MISMATCH` | The remote KB serves a different project | Tell the user; their KB setup points at the wrong server |
 | 13 | `E-MEMBER-VIEW-READ-ONLY` | `kb_feedback` in a member session | Tell the user the id and correction |
 | 14 | `E-KB-OFF` | Member sessions only, on fleet builds that have it: the member runs a sprint dispatched with the knowledge bank off. Nothing was read or changed | Do the task without the KB; do not retry kb_* in this session |
+| 15 | `E-REPO-FOLDER-INVALID` | `repo_folder` does not name a git repository with an origin below the session folder | Pass the folder of a listed checkout, relative to the session folder |
+| 16 | `E-REPO-FOLDER-UNSUPPORTED` | This tool or this fleet does not take `repo_folder` | Call it without `repo_folder` only where the session folder itself is a repository; otherwise skip the call |
 
 ### E-KB-HTTP-AUTH reasons
 

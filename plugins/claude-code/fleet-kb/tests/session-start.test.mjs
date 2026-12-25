@@ -315,7 +315,7 @@ describe('renderContext', () => {
     const text = renderContext({ kind: 'repo', folder: '/r', repository: 'h/o/r' });
     const rules = text.split('\n').slice(2).join('\n');
     const hash = crypto.createHash('sha256').update(rules).digest('hex').slice(0, 16);
-    assert.deepEqual({ RULES_VERSION, hash }, { RULES_VERSION: 2, hash: PINNED_RULES_HASH });
+    assert.deepEqual({ RULES_VERSION, hash }, { RULES_VERSION: 3, hash: PINNED_RULES_HASH });
   });
 });
 const PINNED_RULES_HASH = 'd924d0560fff02f8';

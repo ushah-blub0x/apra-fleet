@@ -23,6 +23,22 @@ out by failing. This plugin adds:
    `kb_session_prime`, how to write a good capture and what never to capture, what each kb_*
    error and auth reason means, and how KB setup works (it only describes it; it never runs
    it). It checks the apra-fleet version first.
+3. **A parent-folder note.** Open Claude Code in a folder that holds several repositories (the
+   folder is in no git repository, or in one without `origin`) and the note lists the
+   repositories directly below it, one line each (`folder: host/path`, plus `(+N more
+   checkouts)` when worktrees or other clones share an origin), read from files only with no
+   git call, at most 500 entries and 1 s. It says to pass `repo_folder` on every kb_* and code_*
+   call, the folder of the checkout being worked in relative to the opened folder, to recall once
+   per repository and to capture in the one repository whose files prove the lesson. What it
+   says depends on the running server (`kb_repo_folder` in `server.json`): with the field, the
+   note above; with a running server that lacks it, one line saying to skip kb_* and code_*
+   calls and to update and restart apra-fleet; with no readable `server.json`, the note plus a
+   line to check `kb_query`'s schema for `repo_folder` first. A folder in no repository with
+   nothing listed below gets one line that names `repo_folder`. Links, junctions and names with
+   control characters or over 100 characters are skipped, and a raw origin URL is never printed.
+4. **A SubagentStart hook.** The same script runs when a subagent starts. In a parent folder it
+   prints the parent-folder note without the six rules (or the update line); in every other case
+   it prints nothing. The headless rule and the built-in copy rule below apply to it as well.
 
 Nothing is captured automatically. The plugin never calls a kb_* tool itself.
 
@@ -134,7 +150,7 @@ local policy in `CLAUDE.md` (who to ask, which repositories are accepted, data r
    never prints a raw remote URL: only the normalised `host/path`, which carries no credentials.
 3. **Never blocks.** On any failure (git missing or slow, bad input, no fleet on this machine) it
    prints nothing and exits 0. It waits at most 2 s for its input; if stdin is not closed by then
-   it goes on without it. The note is capped at 2,200 characters; whole rules are dropped
+   it goes on without it. The note is capped at 2,200 characters (5,000 for the parent-folder note); whole rules are dropped
    from the end if it would be longer.
 4. On Windows git is taken only from absolute PATH entries, never from the opened folder, as fleet
    does.
@@ -143,7 +159,7 @@ local policy in `CLAUDE.md` (who to ask, which repositories are accepted, data r
 
 ```
 .claude-plugin/plugin.json  plugin manifest
-hooks/hooks.json            SessionStart: startup|resume|clear|compact
+hooks/hooks.json            SessionStart: startup|resume|clear|compact; SubagentStart
 hooks/session-start.mjs     the hook (Node >= 18, no dependencies; runs through a symlinked or junctioned folder too)
 skills/kb/SKILL.md          /fleet-kb:kb
 tests/                      node:test or vitest; not loaded by Claude Code, not shipped by apra-fleet

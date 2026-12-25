@@ -35,9 +35,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const PLUGIN_VERSION = '0.1.1';
+export const PLUGIN_VERSION = '0.2.0';
 // Bump whenever the rule wording changes, so observed behaviour maps to one wording.
-export const RULES_VERSION = 2;
+export const RULES_VERSION = 3;
 export const MAX_CHARS = 2200;
 export const GIT_TIMEOUT_MS = 1500;
 export const STDIN_TIMEOUT_MS = 2000;
