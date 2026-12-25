@@ -216,7 +216,7 @@ export function resolveScope(dir, git) {
 // ---------------------------------------------------------------------------
 export const MAX_FOLDER_NAME = 100;
 // C0/C1 controls, DEL, and the Unicode line and paragraph separators.
-const UNSAFE_NAME = /[\u0000-\u001f\u007f-\u009f  ]/;
+const UNSAFE_NAME = new RegExp(['[', '\\u0000-\\u001f', '\\u007f-\\u009f', '\\u2028', '\\u2029', ']'].join(''));
 
 function isSafeName(name) {
   return name.length > 0 && name.length <= MAX_FOLDER_NAME && !UNSAFE_NAME.test(name);
