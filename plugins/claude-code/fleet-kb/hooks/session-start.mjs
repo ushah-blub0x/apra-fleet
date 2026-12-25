@@ -225,21 +225,92 @@ function isSafeName(name) {
   return name.length > 0 && name.length <= MAX_FOLDER_NAME && !UNSAFE_NAME.test(name);
 }
 
-/** `url` of [remote "origin"] in a git config text (the last one wins, as in git), or undefined. */
-function originUrlOf(configText) {
-  let inOrigin = false;
-  let url;
-  for (const raw of configText.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line.startsWith('[')) {
-      inOrigin = /^\[\s*remote\s+"origin"\s*\]/i.test(line);
-      continue;
+const CONFIG_ESCAPES = { n: '\n', t: '\t', b: '\b', '"': '"', '\\': '\\' };
+
+/**
+ * A git config value as git reads it: from `fragment` (the text after the `=`)
+ * and, after a trailing backslash, the following lines. Double quotes group,
+ * backslash escapes work, and an unquoted # or ; starts a comment. Returns
+ * {value, next} (`next` is the index of the line after the value), value
+ * undefined when git would reject the text (a bad escape or an open quote).
+ */
+function readConfigValue(fragment, lines, index) {
+  let out = '';
+  let pendingSpace = '';
+  let inQuote = false;
+  let current = fragment.trimStart();
+  let next = index + 1;
+  for (;;) {
+    let continued = false;
+    for (let i = 0; i < current.length; i++) {
+      const c = current[i];
+      if (c === '\\') {
+        if (i === current.length - 1) { continued = true; break; }
+        const escaped = CONFIG_ESCAPES[current[++i]];
+        if (escaped === undefined) return { value: undefined, next };
+        out += pendingSpace + escaped;
+        pendingSpace = '';
+      } else if (c === '"') {
+        inQuote = !inQuote;
+        out += pendingSpace;
+        pendingSpace = '';
+      } else if (!inQuote && (c === '#' || c === ';')) {
+        break;
+      } else if (!inQuote && /\s/.test(c)) {
+        pendingSpace += c;
+      } else {
+        out += pendingSpace + c;
+        pendingSpace = '';
+      }
     }
-    if (!inOrigin) continue;
-    const m = /^url\s*=\s*(.*)$/i.exec(line);
-    if (m) url = m[1].trim().replace(/^"(.*)"$/, '$1');
+    if (!continued || next >= lines.length) break;
+    current = lines[next++];
   }
-  return url;
+  return { value: inQuote ? undefined : out, next };
+}
+
+/**
+ * The first `url` of [remote "origin"] in a git config text, or undefined; this is
+ * what `git remote get-url origin` prints. The section name is case-insensitive, the
+ * subsection "origin" is not; a value is read as git reads it, so a comment is never
+ * part of the URL. An origin that comes from an included config file is not found.
+ */
+export function originUrlOf(configText) {
+  const lines = configText.split(/\r?\n/);
+  let inOrigin = false;
+  for (let i = 0; i < lines.length;) {
+    let rest = lines[i].trim();
+    if (!rest || rest[0] === '#' || rest[0] === ';') { i++; continue; }
+    if (rest[0] === '[') {
+      const header = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$/.exec(rest);
+      if (!header) { inOrigin = false; i++; continue; }
+      inOrigin = header[1].toLowerCase() === 'remote' && header[2] === 'origin';
+      rest = header[3].trim();
+      if (!rest || rest[0] === '#' || rest[0] === ';') { i++; continue; }
+    }
+    // A variable, possibly on the same line as its section header.
+    const variable = /^([A-Za-z][A-Za-z0-9-]*)\s*(=?)(.*)$/.exec(rest);
+    if (!variable || !variable[2]) { i++; continue; }
+    const { value, next } = readConfigValue(variable[3], lines, i);
+    if (inOrigin && variable[1].toLowerCase() === 'url' && value) return value;
+    i = next;
+  }
+  return undefined;
+}
+
+/**
+ * The repository name to show for an origin URL, or undefined when it should not
+ * get one. Git may rewrite or resolve these (an ext:: command, or a short
+ * alias such as gh:owner/name with no user@ and no dot in the host), so a name
+ * made from the text would be invented.
+ */
+function repositoryNameOf(url) {
+  if (url.includes('::')) return undefined;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) {
+    const scp = /^([^@/]*@)?([^@/:]+):/.exec(url);
+    if (scp && !scp[1] && !scp[2].includes('.')) return undefined;
+  }
+  return normaliseRepositoryRemote(url);
 }
 
 export const MAX_GIT_FILE_BYTES = 1024 * 1024;
@@ -261,20 +332,28 @@ function readSmall(file) {
   return fs.readFileSync(file, 'utf8');
 }
 
+function hasHeadFile(gitDir) {
+  try { return fs.statSync(path.join(gitDir, 'HEAD')).isFile(); } catch { return false; }
+}
+
 /**
- * Where a checkout keeps its config: {configFile, main}. A .git folder is a main
- * checkout. A .git file points to a git dir (gitdir:), whose commondir, when
- * present, is the main repository's git dir; that is a linked worktree.
+ * Where a checkout keeps its config: {configFile, commonDir, main}. A .git folder
+ * (with a HEAD file) is a main checkout. A .git file points to a git dir (gitdir:),
+ * whose commondir, when present, is the main repository's git dir; that is a linked
+ * worktree. `commonDir` is the git folder all checkouts of one repository share.
  */
 function checkoutConfig(child) {
   const dotGit = path.join(child, '.git');
   const st = fs.lstatSync(dotGit);
   if (st.isSymbolicLink()) return undefined;
-  if (st.isDirectory()) return { configFile: path.join(dotGit, 'config'), main: true };
+  if (st.isDirectory()) {
+    return hasHeadFile(dotGit) ? { configFile: path.join(dotGit, 'config'), commonDir: dotGit, main: true } : undefined;
+  }
   if (!st.isFile()) return undefined;
   const pointer = /^gitdir:\s*(.+)$/m.exec(readSmall(dotGit));
   if (!pointer || isNetworkPath(pointer[1].trim())) return undefined;
   const gitDir = path.resolve(child, pointer[1].trim());
+  if (!hasHeadFile(gitDir)) return undefined;
   let commonDir = gitDir;
   const commonFile = path.join(gitDir, 'commondir');
   if (fs.existsSync(commonFile)) {
@@ -283,7 +362,12 @@ function checkoutConfig(child) {
     if (isNetworkPath(target)) return undefined;
     commonDir = path.resolve(gitDir, target);
   }
-  return { configFile: path.join(commonDir, 'config'), main: false };
+  return { configFile: path.join(commonDir, 'config'), commonDir, main: false };
+}
+
+/** A stable identity for a git folder, so two paths to it compare equal. */
+function realPathOrResolved(folder) {
+  try { return fs.realpathSync.native(folder); } catch { return path.resolve(folder); }
 }
 
 /**
@@ -318,8 +402,9 @@ export function findRepositories(dir, { maxEntries = 500, budgetMs = 1000 } = {}
       if (!where) continue;
       const url = originUrlOf(readSmall(where.configFile));
       if (!url) continue;
-      const repository = normaliseRepositoryRemote(url);
-      const key = repository ?? `folder:${entry.name}`;
+      const repository = repositoryNameOf(url);
+      // No name: the checkouts of one repository still share one git folder.
+      const key = repository ?? `git:${realPathOrResolved(where.commonDir)}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push({ folder: entry.name, repository, main: where.main });
     } catch { /* unreadable entry: skip it */ }
